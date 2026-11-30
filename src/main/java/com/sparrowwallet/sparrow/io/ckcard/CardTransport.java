@@ -69,43 +69,8 @@ public class CardTransport {
     }
 
     JsonObject send(String cmd, Map<String, Object> args) throws CardException {
-        Map<String, Object> sendMap = new LinkedHashMap<>();
-        sendMap.put("cmd", cmd);
-        sendMap.putAll(args);
-
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        MapBuilder<CborBuilder> cborBuilder = new CborBuilder().addMap();
-        for(Map.Entry<String, Object> entry : sendMap.entrySet()) {
-            if(entry.getValue() instanceof String strValue) {
-                cborBuilder.put(entry.getKey(), strValue);
-            } else if(entry.getValue() instanceof byte[] byteValue) {
-                cborBuilder.put(entry.getKey(), byteValue);
-            } else if(entry.getValue() instanceof Long longValue) {
-                cborBuilder.put(entry.getKey(), longValue);
-            } else if(entry.getValue() instanceof Integer integerValue) {
-                cborBuilder.put(entry.getKey(), integerValue);
-            } else if(entry.getValue() instanceof Boolean booleanValue) {
-                cborBuilder.put(entry.getKey(), booleanValue);
-            } else if(entry.getValue() instanceof List<?> listValue) {
-                ArrayBuilder<MapBuilder<CborBuilder>> arrayBuilder = cborBuilder.putArray(entry.getKey());
-                for(Object value : listValue) {
-                    if(value instanceof String strValue) {
-                        arrayBuilder.add(strValue);
-                    } else if(value instanceof byte[] byteValue) {
-                        arrayBuilder.add(byteValue);
-                    } else if(value instanceof Long longValue) {
-                        arrayBuilder.add(longValue);
-                    } else if(value instanceof Boolean booleanValue) {
-                        arrayBuilder.add(booleanValue);
-                    }
-                }
-                arrayBuilder.end();
-            }
-        }
-
         try {
-            new CborEncoder(baos).encode(cborBuilder.end().build());
-            byte[] sendBytes = baos.toByteArray();
+            byte[] sendBytes = serialiseRequest(cmd, args);
 
             CardChannel cardChannel = connection.getBasicChannel();
             ResponseAPDU resp = cardChannel.transmit(new CommandAPDU(CBOR_CLA, CBOR_INS, 0, 0, sendBytes));
@@ -144,6 +109,51 @@ public class CardTransport {
         }
 
         return new JsonObject();
+    }
+
+    static byte[] serialiseRequest(String cmd, Map<String, Object> args) throws CborException {
+        Map<String, Object> sendMap = new LinkedHashMap<>();
+        sendMap.put("cmd", cmd);
+        sendMap.putAll(args);
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        MapBuilder<CborBuilder> cborBuilder = new CborBuilder().addMap();
+        for(Map.Entry<String, Object> entry : sendMap.entrySet()) {
+            if(entry.getValue() instanceof String strValue) {
+                cborBuilder.put(entry.getKey(), strValue);
+            } else if(entry.getValue() instanceof byte[] byteValue) {
+                cborBuilder.put(entry.getKey(), byteValue);
+            } else if(entry.getValue() instanceof Long longValue) {
+                cborBuilder.put(entry.getKey(), longValue);
+            } else if(entry.getValue() instanceof Integer integerValue) {
+                cborBuilder.put(entry.getKey(), integerValue);
+            } else if(entry.getValue() instanceof Boolean booleanValue) {
+                cborBuilder.put(new UnicodeString(entry.getKey()), toSimpleValue(booleanValue));
+            } else if(entry.getValue() instanceof List<?> listValue) {
+                ArrayBuilder<MapBuilder<CborBuilder>> arrayBuilder = cborBuilder.putArray(entry.getKey());
+                for(Object value : listValue) {
+                    if(value instanceof String strValue) {
+                        arrayBuilder.add(strValue);
+                    } else if(value instanceof byte[] byteValue) {
+                        arrayBuilder.add(byteValue);
+                    } else if(value instanceof Long longValue) {
+                        arrayBuilder.add(longValue);
+                    } else if(value instanceof Boolean booleanValue) {
+                        arrayBuilder.add(toSimpleValue(booleanValue));
+                    }
+                }
+                arrayBuilder.end();
+            }
+        }
+
+        new CborEncoder(baos).encode(cborBuilder.end().build());
+
+        return baos.toByteArray();
+    }
+
+    private static SimpleValue toSimpleValue(boolean value) {
+        //The SimpleValue constants are mutable and shared across the JVM, so always create a new value
+        return new SimpleValue(value ? SimpleValueType.TRUE : SimpleValueType.FALSE);
     }
 
     private JsonElement getJsonElement(DataItem dataItem) {
