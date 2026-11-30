@@ -1896,6 +1896,14 @@ public class HeadersController extends TransactionFormController implements Init
     @Subscribe
     public void psbtCombined(PSBTCombinedEvent event) {
         if(event.getPsbt().equals(headersForm.getPsbt())) {
+            updateEditable(headersForm.isEditable());
+            if(!headersForm.isEditable() && headersForm.getSigningWallet() == null) {
+                //A combine can add the first signature, which commits to the values that could be edited until now
+                locktimeCurrentHeight.setVisible(false);
+                sigHashForm.setVisible(false);
+                finalizeTransaction.setText("Set Signing Wallet");
+            }
+
             learnSilentPaymentAddresses(headersForm.getSigningWallet(), headersForm.getPsbt());
             if(headersForm.getSigningWallet() != null) {
                 updateSignedKeystores(headersForm.getSigningWallet());
@@ -1911,9 +1919,20 @@ public class HeadersController extends TransactionFormController implements Init
     @Subscribe
     public void psbtFinalized(PSBTFinalizedEvent event) {
         if(event.getPsbt().equals(headersForm.getPsbt())) {
+            updateEditable(headersForm.isEditable());
             learnSilentPaymentAddresses(headersForm.getSigningWallet(), headersForm.getPsbt());
             if(headersForm.getSigningWallet() != null) {
                 updateSignedKeystores(headersForm.getSigningWallet());
+            } else {
+                //A finalized PSBT can be merged before a signing wallet is set, so show it as if it had been opened already finalized
+                locktimeCurrentHeight.setVisible(false);
+                signingWalletForm.setVisible(false);
+                sigHashForm.setVisible(false);
+                finalizeButtonBox.setVisible(false);
+                if(headersForm.getBlockTransaction() == null) {
+                    signaturesForm.setVisible(true);
+                    requestOpenWallets();
+                }
             }
 
             //Signing from the sign buttons hides them, so focus is given to the signatures, which are read as a summary

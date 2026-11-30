@@ -133,6 +133,7 @@ public class InputController extends TransactionFormController implements Initia
         initializeScriptFields(txInput, psbtInput);
         initializeStatusFields(txInput, psbtInput);
         initializeLocktimeFields(txInput);
+        updateEditable(inputForm.isEditable());
 
         if(psbtInput != null) {
             inputForm.getSignatureKeystoreMap().addListener((MapChangeListener<TransactionSignature, Keystore>) c -> {
@@ -364,7 +365,6 @@ public class InputController extends TransactionFormController implements Initia
                 }
             }
         });
-        rbf.setDisable(!inputForm.isEditable());
     }
 
     private void updateSignatures(PSBTInput psbtInput) {
@@ -456,13 +456,16 @@ public class InputController extends TransactionFormController implements Initia
         locktimeRelativeSeconds.valueProperty().addListener((obs, oldValue, newValue) -> {
             setRelativeLocktime(txInput, transaction, oldValue != null);
         });
+    }
 
-        locktimeNoneType.setDisable(!inputForm.isEditable());
-        locktimeAbsoluteType.setDisable(!inputForm.isEditable());
-        locktimeRelativeType.setDisable(!inputForm.isEditable());
-        locktimeRelativeBlocks.setDisable(!inputForm.isEditable());
-        locktimeRelativeSeconds.setDisable(!inputForm.isEditable());
-        locktimeRelativeCombo.setDisable(!inputForm.isEditable());
+    private void updateEditable(boolean editable) {
+        rbf.setDisable(!editable);
+        locktimeNoneType.setDisable(!editable);
+        locktimeAbsoluteType.setDisable(!editable);
+        locktimeRelativeType.setDisable(!editable);
+        locktimeRelativeBlocks.setDisable(!editable);
+        locktimeRelativeSeconds.setDisable(!editable);
+        locktimeRelativeCombo.setDisable(!editable);
     }
 
     private void selectLocktime(TransactionInput txInput) {
@@ -579,13 +582,7 @@ public class InputController extends TransactionFormController implements Initia
     @Subscribe
     public void finalizeTransaction(FinalizeTransactionEvent event) {
         if(inputForm.getPsbt() == event.getPsbt()) {
-            rbf.setDisable(true);
-            locktimeNoneType.setDisable(true);
-            locktimeAbsoluteType.setDisable(true);
-            locktimeRelativeType.setDisable(true);
-            locktimeRelativeBlocks.setDisable(true);
-            locktimeRelativeSeconds.setDisable(true);
-            locktimeRelativeCombo.setDisable(true);
+            updateEditable(false);
         }
     }
 
@@ -596,6 +593,7 @@ public class InputController extends TransactionFormController implements Initia
             updateScriptFields(inputForm.getTransactionInput(), inputForm.getPsbtInput());
             updateSignatures(inputForm.getPsbtInput());
             updateSequence(inputForm.getPsbtInput().getInput());
+            updateEditable(inputForm.isEditable());
         }
     }
 
@@ -605,6 +603,7 @@ public class InputController extends TransactionFormController implements Initia
             updateSpends(inputForm.getPsbtInput().getUtxo());
             updateScriptFields(inputForm.getTransactionInput(), inputForm.getPsbtInput());
             updateSignatures(inputForm.getPsbtInput());
+            updateEditable(inputForm.isEditable());
         }
     }
 

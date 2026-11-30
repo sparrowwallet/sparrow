@@ -189,14 +189,14 @@ public class TransactionController implements Initializable {
                         label.setTooltip(tooltip);
                     }
 
-                    if(form.getSigningWallet() != null) {
-                        setOnDragDetected(null);
-                        setOnDragOver(null);
-                        setOnDragDropped(null);
-                    } else if(form.isEditable()) {
+                    if(form.getSigningWallet() == null && form.isEditable()) {
                         setOnDragDetected(event -> dragDetected(event, this));
                         setOnDragOver(event -> dragOver(event, this));
                         setOnDragDropped(event -> drop(event, this));
+                    } else {
+                        setOnDragDetected(null);
+                        setOnDragOver(null);
+                        setOnDragDropped(null);
                     }
                 }
             }
@@ -801,6 +801,15 @@ public class TransactionController implements Initializable {
             if(changed) {
                 EventManager.get().post(new TransactionChangedEvent(getTransaction()));
             }
+
+            txtree.refresh();
+        }
+    }
+
+    @Subscribe
+    public void psbtFinalized(PSBTFinalizedEvent event) {
+        if(event.getPsbt() == getPSBT()) {
+            txtree.refresh();
         }
     }
 
