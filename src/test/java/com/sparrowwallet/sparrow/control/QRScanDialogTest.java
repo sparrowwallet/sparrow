@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class QRScanDialogTest {
@@ -89,6 +90,78 @@ public class QRScanDialogTest {
         ExtendedKey key = scanned.getExtendedPublicKeys().iterator().next();
         Assertions.assertTrue(key.getKey().isPubKeyOnly());
         Assertions.assertEquals(XPUB, key.toString());
+    }
+
+    @Test
+    public void validKeyDataIsAccepted() {
+        ExtendedKey xpub = ExtendedKey.fromDescriptor(XPUB);
+        ExtendedKey xprv = ExtendedKey.fromDescriptor(XPRV);
+        byte[] privKey = xprv.getKey().getPrivKeyBytes();
+        Assertions.assertArrayEquals(xpub.getKey().getPubKey(), QRScanDialog.QRResultListener.getExtendedKey(hdKey(null)).getKey().getPubKey());
+        for(byte[] keyData : new byte[][] {privKey, prefixed(0, privKey)}) {
+            CryptoHDKey hdKey = new CryptoHDKey(true, keyData, xprv.getKey().getChainCode(), null, origin(), null, Utils.hexToBytes("3442193e"));
+            Assertions.assertArrayEquals(privKey, QRScanDialog.QRResultListener.getExtendedKey(hdKey).getKey().getPrivKeyBytes());
+            Assertions.assertEquals(XPUB, fromCryptoOutput(hdKey).getExtendedPublicKeys().iterator().next().toString());
+        }
+    }
+
+    @Test
+    public void invalidKeyDataIsRefused() {
+        ExtendedKey xpub = ExtendedKey.fromDescriptor(XPUB);
+        byte[] chainCode = xpub.getKey().getChainCode();
+        byte[] x = Arrays.copyOfRange(xpub.getKey().getPubKey(), 1, 33);
+        for(boolean privateKey : new boolean[] {true, false}) {
+            for(int prefix = 0; prefix < 256; prefix++) {
+                boolean validPrefix = privateKey ? prefix == 0 : prefix == 2 || prefix == 3;
+                if(!validPrefix) {
+                    assertRefused(privateKey, prefixed(prefix, x), chainCode);
+                    assertRefused(privateKey, prefixed(prefix, x), null);
+                }
+            }
+            for(int length : new int[] {0, 1, 31, 34, 65}) {
+                assertRefused(privateKey, new byte[length], chainCode);
+                assertRefused(privateKey, new byte[length], null);
+            }
+        }
+        assertRefused(false, x, chainCode);
+        assertRefused(false, x, null);
+    }
+
+    @Test
+    public void invalidChainCodeIsRefused() {
+        for(int length : new int[] {0, 31, 33}) {
+            assertRefused(false, ExtendedKey.fromDescriptor(XPUB).getKey().getPubKey(), new byte[length]);
+            assertRefused(true, ExtendedKey.fromDescriptor(XPRV).getKey().getPrivKeyBytes(), new byte[length]);
+        }
+
+        CryptoHDKey missing = new CryptoHDKey(false, ExtendedKey.fromDescriptor(XPUB).getKey().getPubKey(), null, null, origin(), null, Utils.hexToBytes("3442193e"));
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getExtendedKey(missing));
+        Assertions.assertThrows(IllegalStateException.class, () -> fromCryptoOutput(missing));
+    }
+
+    private static void assertRefused(boolean privateKey, byte[] keyData, byte[] chainCode) {
+        byte[] parentFingerprint = Utils.hexToBytes("3442193e");
+        CryptoHDKey hdKey = new CryptoHDKey(privateKey, keyData, chainCode, null, origin(), null, parentFingerprint);
+        CryptoOutput single = new CryptoOutput(List.of(ScriptExpression.WITNESS_PUBLIC_KEY_HASH), hdKey);
+        CryptoOutput multi = new CryptoOutput(List.of(ScriptExpression.WITNESS_SCRIPT_HASH, ScriptExpression.SORTED_MULTISIG), new MultiKey(1, null, List.of(hdKey(null), hdKey)));
+        CryptoAccount account = new CryptoAccount(parentFingerprint, List.of(single));
+        URKeypath origin = new URKeypath(List.of(new IndexPathComponent(0, true)), parentFingerprint);
+        URHDKey urHdKey = new URHDKey(privateKey, keyData, chainCode, null, origin, null, parentFingerprint);
+        UROutputDescriptor urOutputDescriptor = new UROutputDescriptor("wpkh(@0)", new ArrayList<>(List.of(urHdKey)));
+
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getExtendedKey(hdKey));
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getOutputDescriptor(single));
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getOutputDescriptor(multi));
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getWallets(account));
+        Assertions.assertThrows(IllegalStateException.class, () -> QRScanDialog.QRResultListener.getOutputDescriptor(urOutputDescriptor));
+    }
+
+    private static byte[] prefixed(int prefix, byte[] key) {
+        byte[] prefixed = new byte[33];
+        prefixed[0] = (byte)prefix;
+        System.arraycopy(key, 0, prefixed, 1, 32);
+
+        return prefixed;
     }
 
     @Test

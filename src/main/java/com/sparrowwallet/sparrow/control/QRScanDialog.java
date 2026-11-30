@@ -579,9 +579,9 @@ public class QRScanDialog extends Dialog<QRScanDialog.Result> {
             return address;
         }
 
-        private static ExtendedKey getExtendedKey(CryptoHDKey cryptoHDKey) {
+        static ExtendedKey getExtendedKey(CryptoHDKey cryptoHDKey) {
             if(cryptoHDKey.isPrivateKey()) {
-                DeterministicKey prvKey = HDKeyDerivation.createMasterPrivKeyFromBytes(Arrays.copyOfRange(cryptoHDKey.getKey(), 1, 33), cryptoHDKey.getChainCode(), List.of(ChildNumber.ZERO));
+                DeterministicKey prvKey = HDKeyDerivation.createMasterPrivKeyFromBytes(getExtendedKeyData(cryptoHDKey), cryptoHDKey.getChainCode(), List.of(ChildNumber.ZERO));
                 return new ExtendedKey(prvKey, new byte[4], ChildNumber.ZERO);
             }
 
@@ -589,7 +589,8 @@ public class QRScanDialog extends Dialog<QRScanDialog.Result> {
         }
 
         private static ExtendedKey getExtendedPublicKey(CryptoHDKey cryptoHDKey) {
-            byte[] publicKey = cryptoHDKey.isPrivateKey() ? ECKey.fromPrivate(new BigInteger(1, cryptoHDKey.getKey())).getPubKey() : cryptoHDKey.getKey();
+            byte[] keyData = getExtendedKeyData(cryptoHDKey);
+            byte[] publicKey = cryptoHDKey.isPrivateKey() ? ECKey.fromPrivate(new BigInteger(1, keyData)).getPubKey() : keyData;
             ChildNumber lastChild = ChildNumber.ZERO;
             int depth = 1;
             byte[] parentFingerprint = new byte[4];
@@ -609,11 +610,39 @@ public class QRScanDialog extends Dialog<QRScanDialog.Result> {
             return new ExtendedKey(pubKey, parentFingerprint, lastChild);
         }
 
+        /**
+         * Returns the validated key data, which is a compressed public key, or a private key of 32 bytes with its optional zero prefix removed.
+         */
+        private static byte[] getKeyData(CryptoHDKey cryptoHDKey) {
+            byte[] key = cryptoHDKey.getKey();
+            if(cryptoHDKey.getChainCode() != null && cryptoHDKey.getChainCode().length != 32) {
+                throw new IllegalStateException("Invalid chain code in QR code");
+            }
+
+            if(cryptoHDKey.isPrivateKey() && key.length == 32) {
+                return key;
+            } else if(cryptoHDKey.isPrivateKey() && key.length == 33 && key[0] == 0) {
+                return Arrays.copyOfRange(key, 1, 33);
+            } else if(!cryptoHDKey.isPrivateKey() && key.length == 33 && (key[0] == 2 || key[0] == 3)) {
+                return key;
+            }
+
+            throw new IllegalStateException("Invalid key data in QR code");
+        }
+
+        private static byte[] getExtendedKeyData(CryptoHDKey cryptoHDKey) {
+            if(cryptoHDKey.getChainCode() == null) {
+                throw new IllegalStateException("Missing chain code in QR code");
+            }
+
+            return getKeyData(cryptoHDKey);
+        }
+
         private static ECKey getKey(CryptoHDKey cryptoHDKey) {
             if(cryptoHDKey.isPrivateKey()) {
-                return ECKey.fromPrivate(new BigInteger(1, cryptoHDKey.getKey()));
+                return ECKey.fromPrivate(new BigInteger(1, getKeyData(cryptoHDKey)));
             } else {
-                return ECKey.fromPublicOnly(cryptoHDKey.getKey());
+                return ECKey.fromPublicOnly(getKeyData(cryptoHDKey));
             }
         }
 
