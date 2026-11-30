@@ -784,6 +784,27 @@ public class TransactionController implements Initializable {
     }
 
     @Subscribe
+    public void psbtCombined(PSBTCombinedEvent event) {
+        if(event.getPsbt() == getPSBT()) {
+            //A combine can update the input sequences, which BIP370 does not include in the identity of a PSBT
+            boolean changed = false;
+            List<TransactionInput> psbtTxInputs = getPSBT().getTransaction().getInputs();
+            for(int i = 0; i < psbtTxInputs.size(); i++) {
+                TransactionInput txInput = getTransaction().getInputs().get(i);
+                long sequence = psbtTxInputs.get(i).getSequenceNumber();
+                if(txInput.getSequenceNumber() != sequence) {
+                    txInput.setSequenceNumber(sequence);
+                    changed = true;
+                }
+            }
+
+            if(changed) {
+                EventManager.get().post(new TransactionChangedEvent(getTransaction()));
+            }
+        }
+    }
+
+    @Subscribe
     public void psbtReordered(PSBTReorderedEvent event) {
         if(event.getPsbt() == getPSBT()) {
             txhex.setTransaction(getTransaction());

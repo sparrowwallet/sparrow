@@ -113,6 +113,8 @@ public class InputController extends TransactionFormController implements Initia
     @FXML
     private ComboBox<String> locktimeRelativeCombo;
 
+    private boolean updatingSequence;
+
     @Override
     public void initialize(URL location, ResourceBundle resources) {
         EventManager.get().register(this);
@@ -338,6 +340,10 @@ public class InputController extends TransactionFormController implements Initia
         Transaction transaction = inputForm.getTransaction();
         rbf.setSelected(txInput.isReplaceByFeeEnabled());
         rbf.selectedProperty().addListener((observable, oldValue, newValue) -> {
+            if(updatingSequence) {
+                return;
+            }
+
             if(newValue) {
                 if(txInput.isAbsoluteTimeLockDisabled()) {
                     locktimeToggleGroup.selectToggle(locktimeAbsoluteType);
@@ -391,18 +397,19 @@ public class InputController extends TransactionFormController implements Initia
             if(new_toggle == null) {
                 old_toggle.setSelected(true);
             } else {
-                //The first selection shows the sequence the input already has, which is not written until the selection changes
+                //The first selection shows the sequence the input already has, which is not written until the selection is changed by the user
+                boolean changed = old_toggle != null && !updatingSequence;
                 String selection = locktimeToggleGroup.getSelectedToggle().getUserData().toString();
                 if(selection.equals("none")) {
                     locktimeFieldset.getChildren().removeAll(locktimeRelativeField, locktimeAbsoluteField);
                     locktimeFieldset.getChildren().add(locktimeAbsoluteField);
                     updateAbsoluteLocktimeField(transaction);
                     locktimeAbsoluteField.setDisable(true);
-                    if(old_toggle != null) {
+                    if(changed) {
                         setInputSequenceNumber(txInput, TransactionInput.SEQUENCE_LOCKTIME_DISABLED);
                     }
                     rbf.setSelected(false);
-                    if(old_toggle != null) {
+                    if(changed) {
                         EventManager.get().post(new TransactionChangedEvent(transaction));
                     }
                 } else if(selection.equals("absolute")) {
@@ -410,7 +417,7 @@ public class InputController extends TransactionFormController implements Initia
                     locktimeFieldset.getChildren().add(locktimeAbsoluteField);
                     updateAbsoluteLocktimeField(transaction);
                     locktimeAbsoluteField.setDisable(false);
-                    if(old_toggle != null) {
+                    if(changed) {
                         setInputSequenceNumber(txInput, rbf.selectedProperty().getValue() ? TransactionInput.SEQUENCE_RBF_ENABLED : TransactionInput.SEQUENCE_RBF_DISABLED);
                         EventManager.get().post(new TransactionChangedEvent(transaction));
                     }
@@ -420,7 +427,7 @@ public class InputController extends TransactionFormController implements Initia
                     if(locktimeRelativeCombo.getValue() == null) {
                         locktimeRelativeCombo.getSelectionModel().select(0);
                     }
-                    setRelativeLocktime(txInput, transaction, old_toggle != null);
+                    setRelativeLocktime(txInput, transaction, changed);
                     rbf.setSelected(true);
                 }
             }
@@ -437,20 +444,7 @@ public class InputController extends TransactionFormController implements Initia
         });
 
         locktimeRelativeType.setDisable(!transaction.isRelativeLocktimeAllowed());
-        if(txInput.isAbsoluteTimeLockDisabled()) {
-            locktimeToggleGroup.selectToggle(locktimeNoneType);
-        } else if(txInput.isAbsoluteTimeLocked()) {
-            locktimeToggleGroup.selectToggle(locktimeAbsoluteType);
-        } else {
-            if(txInput.isRelativeTimeLockedInBlocks()) {
-                locktimeRelativeBlocks.valueFactoryProperty().get().setValue((int)txInput.getRelativeLocktime());
-                locktimeRelativeCombo.getSelectionModel().select(0);
-            } else {
-                locktimeRelativeSeconds.valueFactoryProperty().get().setValue(Duration.ofSeconds(txInput.getRelativeLocktime() * TransactionInput.RELATIVE_TIMELOCK_SECONDS_INCREMENT));
-                locktimeRelativeCombo.getSelectionModel().select(1);
-            }
-            locktimeToggleGroup.selectToggle(locktimeRelativeType);
-        }
+        selectLocktime(txInput);
 
         locktimeRelativeBlocks.valueProperty().addListener((obs, oldValue, newValue) -> {
             if(newValue == null || newValue < 0 || newValue > TransactionInput.RELATIVE_TIMELOCK_VALUE_MASK) {
@@ -471,6 +465,33 @@ public class InputController extends TransactionFormController implements Initia
         locktimeRelativeCombo.setDisable(!inputForm.isEditable());
     }
 
+    private void selectLocktime(TransactionInput txInput) {
+        if(txInput.isAbsoluteTimeLockDisabled()) {
+            locktimeToggleGroup.selectToggle(locktimeNoneType);
+        } else if(txInput.isAbsoluteTimeLocked()) {
+            locktimeToggleGroup.selectToggle(locktimeAbsoluteType);
+        } else {
+            if(txInput.isRelativeTimeLockedInBlocks()) {
+                locktimeRelativeBlocks.valueFactoryProperty().get().setValue((int)txInput.getRelativeLocktime());
+                locktimeRelativeCombo.getSelectionModel().select(0);
+            } else {
+                locktimeRelativeSeconds.valueFactoryProperty().get().setValue(Duration.ofSeconds(txInput.getRelativeLocktime() * TransactionInput.RELATIVE_TIMELOCK_SECONDS_INCREMENT));
+                locktimeRelativeCombo.getSelectionModel().select(1);
+            }
+            locktimeToggleGroup.selectToggle(locktimeRelativeType);
+        }
+    }
+
+    private void updateSequence(TransactionInput txInput) {
+        updatingSequence = true;
+        try {
+            selectLocktime(txInput);
+            rbf.setSelected(txInput.isReplaceByFeeEnabled());
+        } finally {
+            updatingSequence = false;
+        }
+    }
+
     private void updateAbsoluteLocktimeField(Transaction transaction) {
         long locktime = transaction.getLocktime();
         if(locktime < Transaction.MAX_BLOCK_LOCKTIME) {
@@ -484,7 +505,7 @@ public class InputController extends TransactionFormController implements Initia
     }
 
     private void setRelativeLocktime(TransactionInput txInput, Transaction transaction, boolean changed) {
-        if(!changed) {
+        if(!changed || updatingSequence) {
             return;
         }
 
@@ -574,6 +595,7 @@ public class InputController extends TransactionFormController implements Initia
             updateSpends(inputForm.getPsbtInput().getUtxo());
             updateScriptFields(inputForm.getTransactionInput(), inputForm.getPsbtInput());
             updateSignatures(inputForm.getPsbtInput());
+            updateSequence(inputForm.getPsbtInput().getInput());
         }
     }
 
