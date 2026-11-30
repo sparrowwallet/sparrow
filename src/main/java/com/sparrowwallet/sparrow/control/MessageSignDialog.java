@@ -425,11 +425,19 @@ public class MessageSignDialog extends Dialog<ButtonBar.ButtonData> {
     private void signDeviceKeystore(Wallet deviceWallet) {
         List<String> fingerprints = List.of(deviceWallet.getKeystores().getFirst().getKeyDerivation().getMasterFingerprint());
         KeyDerivation fullDerivation = deviceWallet.getKeystores().getFirst().getKeyDerivation().extend(walletNode.getDerivation());
-        DeviceSignMessageDialog deviceSignMessageDialog = new DeviceSignMessageDialog(fingerprints, deviceWallet, message.getText().trim(), fullDerivation);
+        ECKey signingPubKey = deviceWallet.getKeystores().getFirst().getPubKey(walletNode);
+        String messageText = message.getText().trim();
+        DeviceSignMessageDialog deviceSignMessageDialog = new DeviceSignMessageDialog(fingerprints, deviceWallet, messageText, fullDerivation);
         deviceSignMessageDialog.initOwner(getDialogPane().getScene().getWindow());
         Optional<String> optSignature = deviceSignMessageDialog.showAndWait();
         if(optSignature.isPresent()) {
-            showSignature(optSignature.get());
+            try {
+                signingPubKey.verifyMessage(messageText, optSignature.get());
+                showSignature(optSignature.get());
+            } catch(Exception e) {
+                log.error("Invalid message signature returned by device", e);
+                AppServices.showErrorDialog("Invalid signature", "The signature returned by the device did not match the message for this address.");
+            }
         }
     }
 

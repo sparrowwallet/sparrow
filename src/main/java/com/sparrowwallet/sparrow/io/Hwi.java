@@ -599,6 +599,7 @@ public class Hwi {
         public boolean showPairing(String code, DeviceResponse response) throws DeviceException {
             CountDownLatch latch = new CountDownLatch(1);
             AtomicBoolean confirmedDevice = new AtomicBoolean(false);
+            CompletableFuture<Boolean> confirmedHost = new CompletableFuture<>();
             AtomicReference<DeviceException> deviceException = new AtomicReference<>();
 
             Thread showPairingDeviceThread = new Thread(() -> {
@@ -615,6 +616,12 @@ public class Hwi {
             Platform.runLater(() -> {
                 pairingDialog = new BitBoxPairingDialog(code);
                 pairingDialog.initOwner(AppServices.getActiveWindow());
+                //The dialog's hidden event is not fired when it is closed along with its owner
+                pairingDialog.showingProperty().addListener((_, _, showing) -> {
+                    if(!showing) {
+                        confirmedHost.complete(pairingDialog.isConfirmed());
+                    }
+                });
                 pairingDialog.show();
             });
 
@@ -625,8 +632,10 @@ public class Hwi {
             }
 
             Platform.runLater(() -> {
-                if(pairingDialog != null && pairingDialog.isShowing()) {
-                    pairingDialog.setResult(ButtonType.APPLY);
+                if(confirmedDevice.get()) {
+                    pairingDialog.setDeviceConfirmed();
+                } else {
+                    closePairingDialog();
                 }
                 if(deviceException.get() == null && !confirmedDevice.get()) {
                     AppServices.showWarningDialog("Pairing Refused", "Pairing was refused on the device.");
@@ -637,7 +646,19 @@ public class Hwi {
                 throw deviceException.get();
             }
 
-            return confirmedDevice.get();
+            try {
+                return confirmedDevice.get() && confirmedHost.get(); // Block until dialog is closed
+            } catch(InterruptedException | ExecutionException e) {
+                Thread.currentThread().interrupt();
+                Platform.runLater(this::closePairingDialog);
+                return false;
+            }
+        }
+
+        private void closePairingDialog() {
+            if(pairingDialog != null && pairingDialog.isShowing()) {
+                pairingDialog.setResult(ButtonType.CANCEL);
+            }
         }
     }
 

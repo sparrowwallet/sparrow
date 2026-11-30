@@ -134,6 +134,11 @@ public class FileKeystoreExportPane extends TitledDescriptionPane {
                     deviceSignMessageDialog.initOwner(this.getScene().getWindow());
                     Optional<String> optSignature = deviceSignMessageDialog.showAndWait();
                     if(optSignature.isPresent()) {
+                        try {
+                            keystore.getExtendedPublicKey().getKey().verifyMessage(message, optSignature.get());
+                        } catch(Exception e) {
+                            throw new ExportException("The signature returned by the device did not match the export.");
+                        }
                         exporter.addSignature(keystore, optSignature.get(), baos);
                     }
                 } else if(keystore.getSource() == KeystoreSource.SW_SEED) {
