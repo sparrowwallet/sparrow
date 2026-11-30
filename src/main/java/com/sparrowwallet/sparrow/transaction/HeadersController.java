@@ -2079,6 +2079,7 @@ public class HeadersController extends TransactionFormController implements Init
     public void psbtReordered(PSBTReorderedEvent event) {
         if(event.getPsbt().equals(headersForm.getPsbt())) {
             updateTxId();
+            outputIndexLabels.clear();
             headersForm.setWalletTransaction(getWalletTransaction(headersForm.getInputTransactions()));
             registerPayjoinURI();
         }

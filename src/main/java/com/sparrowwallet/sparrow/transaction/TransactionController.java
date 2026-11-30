@@ -626,10 +626,18 @@ public class TransactionController implements Initializable {
         }
 
         PSBT psbt = getPSBT();
+        //A PSBTv0 provides the transaction shown, so moving an item in the PSBT has already moved it there
+        boolean sharedTransaction = psbt.getTransaction() == getTransaction();
         if(draggedItem.getValue() instanceof InputForm) {
             psbt.moveInput(fromIndex, toIndex);
+            if(!sharedTransaction) {
+                getTransaction().moveInput(fromIndex, toIndex);
+            }
         } else if(draggedItem.getValue() instanceof OutputForm) {
             psbt.moveOutput(fromIndex, toIndex);
+            if(!sharedTransaction) {
+                getTransaction().moveOutput(fromIndex, toIndex);
+            }
         }
 
         for(int i = 0; i < draggedItem.getParent().getChildren().size(); i++) {
@@ -638,7 +646,6 @@ public class TransactionController implements Initializable {
             }
         }
 
-        txdata.setTransaction(psbt.getTransaction());
         txtree.getSelectionModel().select(draggedItem);
         event.setDropCompleted(true);
 

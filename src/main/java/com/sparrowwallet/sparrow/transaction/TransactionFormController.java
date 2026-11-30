@@ -52,6 +52,7 @@ public abstract class TransactionFormController extends BaseController {
             TransactionOutput output = outputs.get(i);
             String name = getPieDataName(i, output);
             pie.getData().get(i).setName(name);
+            pie.getData().get(i).setPieValue(output.getValue());
         }
 
         refreshPieTooltips(pie);

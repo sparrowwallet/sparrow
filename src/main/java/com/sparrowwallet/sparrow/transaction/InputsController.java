@@ -185,6 +185,13 @@ public class InputsController extends TransactionFormController implements Initi
     }
 
     @Subscribe
+    public void psbtReordered(PSBTReorderedEvent event) {
+        if(event.getPsbt().equals(inputsForm.getPsbt())) {
+            updatePSBTInputs(inputsForm.getPsbt());
+        }
+    }
+
+    @Subscribe
     public void psbtFinalized(PSBTFinalizedEvent event) {
         if(event.getPsbt().equals(inputsForm.getPsbt())) {
             updatePSBTInputs(inputsForm.getPsbt());

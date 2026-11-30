@@ -617,7 +617,7 @@ public class InputController extends TransactionFormController implements Initia
     @Subscribe
     public void psbtReordered(PSBTReorderedEvent event) {
         if(event.getPsbt().equals(inputForm.getPsbt())) {
-            updateInputLegendFromWallet(inputForm.getTransactionInput(), null);
+            updateInputLegendFromWallet(inputForm.getTransactionInput(), inputForm.getWallet());
         }
     }
 
