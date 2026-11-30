@@ -650,7 +650,6 @@ public class HeadersController extends TransactionFormController implements Init
     private double getVirtualSize() {
         double virtualSize = headersForm.getTransaction().getVirtualSize();
         if(headersForm.getPsbt() != null) {
-            //Signing computes the output scripts on the PSBT outputs alone, so whether one is still to be added is asked of the transaction being sized
             List<TransactionOutput> txOutputs = headersForm.getTransaction().getOutputs();
             List<PSBTOutput> psbtOutputs = headersForm.getPsbt().getPsbtOutputs();
             for(int i = 0; i < txOutputs.size(); i++) {
@@ -747,8 +746,8 @@ public class HeadersController extends TransactionFormController implements Init
                         outputs.add(new WalletTransaction.ChangeOutput(txOutput, changeNode, txOutput.getValue()));
                     }
                 } else {
-                    Address toAddress = txOutput.getScript().getToAddress();
                     SilentPaymentAddress spAddress = headersForm.getSilentPaymentAddress(txOutput);
+                    Address toAddress = headersForm.getDisplayAddress(txOutput);
                     if(spAddress != null && wallet.getPolicyType() == PolicyType.SINGLE_SP && wallet.getSilentPaymentScanAddress().getChangeAddress().getSilentPaymentAddress().equals(spAddress)) {
                         if(transaction.getOutputs().size() == 4 && transaction.getOutputs().stream().anyMatch(txo -> txo != txOutput && txo.getValue() == txOutput.getValue())) {
                             Payment.Type type = selectedTxos.values().stream().allMatch(Objects::nonNull) ? Payment.Type.FAKE_MIX : Payment.Type.MIX;
@@ -821,8 +820,8 @@ public class HeadersController extends TransactionFormController implements Init
             List<Payment> payments = new ArrayList<>();
             List<WalletTransaction.Output> outputs = new ArrayList<>();
             for(TransactionOutput txOutput : transaction.getOutputs()) {
-                Address address = txOutput.getScript().getToAddress();
                 SilentPaymentAddress silentPaymentAddress = headersForm.getSilentPaymentAddress(txOutput);
+                Address address = headersForm.getDisplayAddress(txOutput);
                 BlockTransactionHashIndex receivedTxo = getBlockTransactionOutput(txOutput);
                 String label = receivedTxo != null ? receivedTxo.getLabel() : null;
                 if(address != null || silentPaymentAddress != null) {
@@ -1323,6 +1322,7 @@ public class HeadersController extends TransactionFormController implements Init
                     signingWallet.addSilentPaymentAddress(silentPayment.getAddress(), silentPayment.getSilentPaymentAddress());
                 }
                 EventManager.get().post(new WalletSilentPaymentAddressesChangedEvent(signingWallet));
+                headersForm.getTransactionData().updateOutputScripts();
                 EventManager.get().post(new TransactionOutputsChangedEvent(headersForm.getTransaction()));
             }
             unencryptedWallet.sign(signingNodes);
@@ -1976,6 +1976,7 @@ public class HeadersController extends TransactionFormController implements Init
     @Subscribe
     public void transactionOutputsChanged(TransactionOutputsChangedEvent event) {
         if(event.getTransaction().equals(headersForm.getTransaction())) {
+            updateSize();
             headersForm.setWalletTransaction(getWalletTransaction(headersForm.getInputTransactions()));
         }
     }

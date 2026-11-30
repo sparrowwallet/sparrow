@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.transaction;
 
+import com.sparrowwallet.drongo.address.Address;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.protocol.TransactionOutput;
@@ -116,6 +117,14 @@ public abstract class TransactionForm {
 
     public SilentPaymentAddress getSilentPaymentAddress(TransactionOutput output) {
         return txdata.getSilentPaymentAddress(output);
+    }
+
+    /**
+     * Returns the address to show for the given output. A silent payment output is shown by its silent payment address until the transaction is extracted,
+     * even where its output script has already been computed, so that the recipient does not change on signing.
+     */
+    public Address getDisplayAddress(TransactionOutput output) {
+        return getSilentPaymentAddress(output) == null || isTransactionFinalized() ? output.getScript().getToAddress() : null;
     }
 
     public boolean isEditable() {

@@ -56,6 +56,48 @@ public class TransactionData {
         this.transaction = transaction;
     }
 
+    /**
+     * Updates the input sequences of the transaction to those of the PSBT it was created from, which a combine can change since BIP370 does not include
+     * them in the identity of a PSBT. The transaction is updated in place, as the views of it hold references to its inputs.
+     *
+     * @return true if any sequence was changed
+     */
+    boolean updateInputSequences() {
+        boolean changed = false;
+        List<TransactionInput> psbtTxInputs = psbt.getTransaction().getInputs();
+        for(int i = 0; i < psbtTxInputs.size(); i++) {
+            TransactionInput txInput = transaction.getInputs().get(i);
+            long sequence = psbtTxInputs.get(i).getSequenceNumber();
+            if(txInput.getSequenceNumber() != sequence) {
+                txInput.setSequenceNumber(sequence);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    /**
+     * Updates the output scripts of the transaction to those of the PSBT it was created from, where the scripts of silent payment outputs are set once computed.
+     * The transaction is updated in place, as the views of it hold references to its outputs.
+     *
+     * @return true if any script was changed
+     */
+    boolean updateOutputScripts() {
+        boolean changed = false;
+        List<TransactionOutput> psbtTxOutputs = psbt.getTransaction().getOutputs();
+        for(int i = 0; i < psbtTxOutputs.size(); i++) {
+            TransactionOutput txOutput = transaction.getOutputs().get(i);
+            byte[] scriptBytes = psbtTxOutputs.get(i).getScriptBytes();
+            if(!Arrays.equals(txOutput.getScriptBytes(), scriptBytes)) {
+                txOutput.setScriptBytes(scriptBytes);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
     public String getName() {
         return name;
     }
@@ -211,7 +253,7 @@ public class TransactionData {
     }
 
     protected SilentPaymentAddress getSilentPaymentAddress(TransactionOutput txOutput) {
-        if(getPsbt() != null && txOutput.getParent() != null) {
+        if(getPsbt() != null && txOutput.getParent() == transaction) {
             for(PSBTOutput psbtOutput : getPsbt().getPsbtOutputs()) {
                 if(psbtOutput.getOutput().getIndex() == txOutput.getIndex() && psbtOutput.getSilentPaymentAddress() != null) {
                     return psbtOutput.getSilentPaymentAddress();

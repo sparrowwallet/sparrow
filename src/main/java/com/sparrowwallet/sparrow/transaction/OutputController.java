@@ -89,7 +89,7 @@ public class OutputController extends TransactionFormController implements Initi
     private void updateSends(TransactionOutput txOutput) {
         value.setValue(txOutput.getValue());
         to.setVisible(false);
-        Address toAddress = txOutput.getScript().getToAddress();
+        Address toAddress = outputForm.getDisplayAddress(txOutput);
         SilentPaymentAddress silentPaymentAddress = outputForm.getSilentPaymentAddress(txOutput);
         if(toAddress != null) {
             to.setVisible(true);
@@ -224,6 +224,14 @@ public class OutputController extends TransactionFormController implements Initi
     @Subscribe
     public void transactionOutputsChanged(TransactionOutputsChangedEvent event) {
         if(event.getTransaction().equals(outputForm.getTransaction())) {
+            updateSends(outputForm.getTransactionOutput());
+            updateScriptPubKey(outputForm.getTransactionOutput());
+        }
+    }
+
+    @Subscribe
+    public void transactionExtracted(TransactionExtractedEvent event) {
+        if(event.getPsbt().equals(outputForm.getPsbt())) {
             updateSends(outputForm.getTransactionOutput());
             updateScriptPubKey(outputForm.getTransactionOutput());
         }

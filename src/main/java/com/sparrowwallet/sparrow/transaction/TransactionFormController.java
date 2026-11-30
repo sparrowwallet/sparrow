@@ -47,16 +47,21 @@ public abstract class TransactionFormController extends BaseController {
     }
 
     protected void updatePieData(PieChart pie, List<TransactionOutput> outputs) {
-        for(int i = 0; i < outputs.size(); i++) {
+        //No data is set where there are too many outputs to show
+        for(int i = 0; i < outputs.size() && i < pie.getData().size(); i++) {
             TransactionOutput output = outputs.get(i);
             String name = getPieDataName(i, output);
             pie.getData().get(i).setName(name);
         }
+
+        refreshPieTooltips(pie);
+        //Changing a name recreates the legend items
+        Platform.runLater(() -> applyAddressLabelSkinToLegend(pie));
     }
 
     private String getPieDataName(int i, TransactionOutput output) {
         String name = "#" + i;
-        Address address = output.getScript().getToAddress();
+        Address address = getTransactionForm().getDisplayAddress(output);
         SilentPaymentAddress silentPaymentAddress = getTransactionForm().getSilentPaymentAddress(output);
         if(address != null) {
             name = name + " " + address.getAddress();
