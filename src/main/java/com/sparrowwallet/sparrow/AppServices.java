@@ -806,7 +806,8 @@ public class AppServices {
         if(signingWallet != null) {
             signingWallet.verifySilentPaymentScripts(psbt);
         } else if(psbt != null && psbt.hasSilentPaymentOutputs()) {
-            //A PSBT has no signing wallet until it is finalized, so its outputs are proven against the open wallet providing all of its inputs
+            //A PSBT has no signing wallet until it is finalized, so its outputs are proven against the open wallet providing all of its inputs.
+            //Without one there are no input keys to prove against, but such a PSBT cannot be signed here, and extraction proves its outputs against the final transaction
             Optional<Wallet> optInputWallet = get().getOpenWallets().keySet().stream()
                     .filter(wallet -> wallet.getSigningNodes(psbt).size() == psbt.getPsbtInputs().size()).findFirst();
             if(optInputWallet.isPresent()) {
