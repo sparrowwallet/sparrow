@@ -6,7 +6,7 @@ import com.sparrowwallet.drongo.protocol.BlockHeader;
 import com.sparrowwallet.drongo.protocol.HeaderCheckpoints;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.VerificationException;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.io.Storage;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -38,16 +38,17 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 public class HeaderStoreTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     @BeforeAll
     public static void setUpAll() {
         //Config.get() caches its instance statically for the life of the JVM, so keep this test from loading the developer's real config
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

@@ -11,7 +11,7 @@ import com.sparrowwallet.drongo.protocol.VerificationException;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.ChainTip;
 import com.sparrowwallet.sparrow.EventManager;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.ChainReorgEvent;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.io.Storage;
@@ -71,6 +71,7 @@ public class HeaderSyncTest {
 
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private ElectrumServerRpc previousElectrumServerRpc;
     private CloseableTransport previousTransport;
@@ -79,12 +80,12 @@ public class HeaderSyncTest {
     @BeforeAll
     public static void setUpAll() {
         //Config.get() caches its instance statically for the life of the JVM, so keep this test from loading the developer's real config
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

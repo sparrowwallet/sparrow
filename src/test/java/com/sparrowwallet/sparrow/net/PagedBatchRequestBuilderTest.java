@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.arteam.simplejsonrpc.client.Transport;
 import com.github.arteam.simplejsonrpc.client.exception.JsonRpcBatchException;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -35,18 +35,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class PagedBatchRequestBuilderTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     @BeforeAll
     public static void setUp() {
         //Config.get() caches its instance statically for the life of the JVM, so keep these tests from loading the developer's real config
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDown() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @Test

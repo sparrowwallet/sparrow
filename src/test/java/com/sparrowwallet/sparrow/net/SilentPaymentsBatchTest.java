@@ -23,7 +23,7 @@ import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -55,6 +55,7 @@ public class SilentPaymentsBatchTest {
 
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private ElectrumServerRpc previousElectrumServerRpc;
     private CloseableTransport previousTransport;
@@ -65,12 +66,12 @@ public class SilentPaymentsBatchTest {
 
     @BeforeAll
     public static void setUpAll() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

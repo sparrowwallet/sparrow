@@ -1,7 +1,7 @@
 package com.sparrowwallet.sparrow.net;
 
 import com.sparrowwallet.drongo.Network;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.io.Config;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -16,18 +16,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class IpAddressMatcherTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     @BeforeAll
     public static void setUp() {
         //Isolate Config.get() from the developer's config so the proxy setting can be changed safely
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
         Network.set(Network.MAINNET);
     }
 
     @AfterAll
     public static void tearDown() {
         Config.get().setUseProxy(false);
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @Test

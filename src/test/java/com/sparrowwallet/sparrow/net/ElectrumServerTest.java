@@ -17,7 +17,7 @@ import com.sparrowwallet.drongo.protocol.HeaderChainState;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.ChainTip;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.io.Config;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -42,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 public class ElectrumServerTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     //A plain BIP32 extended public key, since the wallet only needs to derive addresses to have script hashes
     private static final String TEST_XPUB = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
@@ -55,13 +56,13 @@ public class ElectrumServerTest {
     @BeforeAll
     public static void setUpAll() {
         //Config.get() caches its instance for the life of the JVM but resolves the file to write on each flush, so a test changing a setting must
-        //never be able to reach the developer's own Sparrow home. The test task sets this too; this is here for a run that bypasses it
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        //never be able to reach the developer's own Sparrow home
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

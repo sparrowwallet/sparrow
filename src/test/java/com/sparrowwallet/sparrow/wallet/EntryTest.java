@@ -6,7 +6,7 @@ import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -28,16 +28,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 public class EntryTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     @BeforeAll
     public static void setup() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
         Network.set(Network.MAINNET);
     }
 
     @AfterAll
     public static void tearDown() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
         Network.set(null);
     }
 

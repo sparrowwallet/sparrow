@@ -1,7 +1,7 @@
 package com.sparrowwallet.sparrow.net;
 
 import com.google.common.net.HostAndPort;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -40,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class TcpTransportTimeoutTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private static final int TEST_READ_TIMEOUT_SECS = 1;
 
@@ -47,12 +48,12 @@ public class TcpTransportTimeoutTest {
     public static void setUp() {
         //Config.get() caches its instance statically for the life of the JVM, so keep these tests from loading
         //the developer's real config and leaving it cached for every test class that runs afterwards
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDown() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @Test

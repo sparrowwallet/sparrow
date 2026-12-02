@@ -1,6 +1,6 @@
 package com.sparrowwallet.sparrow.net;
 
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class SubscriptionServiceTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private static final String SCRIPT_HASH = "0000000000000000000000000000000000000000000000000000000000000001";
 
@@ -28,12 +29,12 @@ public class SubscriptionServiceTest {
 
     @BeforeAll
     public static void setUpAll() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

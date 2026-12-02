@@ -25,7 +25,7 @@ import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.ChainTip;
 import com.sparrowwallet.sparrow.EventManager;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.RequestWalletRefreshEvent;
 import com.sparrowwallet.sparrow.event.TransactionProofsFailedEvent;
 import com.sparrowwallet.sparrow.event.TransactionProofsRefusedEvent;
@@ -91,6 +91,7 @@ public class TransactionProofTest {
 
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private ElectrumServerRpc previousElectrumServerRpc;
     private CloseableTransport previousTransport;
@@ -105,12 +106,12 @@ public class TransactionProofTest {
 
     @BeforeAll
     public static void setUpAll() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

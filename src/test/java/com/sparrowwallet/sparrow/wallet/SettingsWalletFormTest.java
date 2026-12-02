@@ -12,7 +12,7 @@ import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.EventManager;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.KeystoreEncryptionChangedEvent;
 import com.sparrowwallet.sparrow.io.PersistenceType;
 import com.sparrowwallet.sparrow.io.Storage;
@@ -27,17 +27,18 @@ import java.util.List;
 public class SettingsWalletFormTest {
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private final List<KeystoreEncryptionChangedEvent> encryptionEvents = new ArrayList<>();
 
     @BeforeAll
     public static void setUpAll() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

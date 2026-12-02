@@ -1,6 +1,6 @@
 package com.sparrowwallet.sparrow.net.cormorant.bitcoind;
 
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.io.Server;
 import com.sparrowwallet.sparrow.io.Storage;
@@ -34,13 +34,14 @@ public class BitcoindTransportProxyTest {
 
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private static SocksProxy proxy;
 
     @BeforeAll
     public static void setUp() throws Exception {
         //Config.get() caches its instance for the life of the JVM, so keep these tests from loading the developer's real config and leaving it cached for those that follow
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
         proxy = new SocksProxy();
         Config.get().setProxyServer("127.0.0.1:" + proxy.getPort());
         Config.get().setUseProxy(true);
@@ -51,7 +52,7 @@ public class BitcoindTransportProxyTest {
         Config.get().setUseProxy(false);
         Config.get().setProxyServer(null);
         proxy.close();
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach

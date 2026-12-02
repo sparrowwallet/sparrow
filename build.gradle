@@ -112,7 +112,7 @@ dependencies {
     implementation('io.github.doblon8:jzbar:0.5.0')
     testImplementation('org.junit.jupiter:junit-jupiter-api:5.14.1')
     testRuntimeOnly('org.junit.jupiter:junit-jupiter-engine:5.14.1')
-    testRuntimeOnly('org.junit.platform:junit-platform-launcher')
+    testImplementation('org.junit.platform:junit-platform-launcher')
 }
 
 compileJava {
@@ -129,8 +129,9 @@ test {
         //Checkpoint verification needs the network and checks compiled in data rather than code, so it is a release checklist step
         excludeTags 'checkpoint'
     }
+    //test classes run in separate JVMs, each using its own temporary Sparrow home and ephemeral ports
+    maxParallelForks = Math.max(1, Runtime.runtime.availableProcessors().intdiv(2))
     jvmArgs = ["--enable-native-access=ALL-UNNAMED"]
-    systemProperty 'sparrow.home', layout.buildDirectory.dir('test-home').get().asFile.absolutePath
 }
 
 tasks.register('verifyCheckpoint', Test) {

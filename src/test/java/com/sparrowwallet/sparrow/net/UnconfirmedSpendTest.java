@@ -19,7 +19,7 @@ import com.sparrowwallet.drongo.protocol.TransactionWitness;
 import com.sparrowwallet.drongo.psbt.PSBT;
 import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.EventManager;
-import com.sparrowwallet.sparrow.SparrowWallet;
+import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.UnsignedTransactionsEvent;
 import com.sparrowwallet.sparrow.io.Config;
 import org.junit.jupiter.api.AfterAll;
@@ -48,6 +48,7 @@ public class UnconfirmedSpendTest {
 
     @TempDir
     private static Path tempHome;
+    private static TestHome testHome;
 
     private ServerType previousServerType;
     private ElectrumServerRpc previousElectrumServerRpc;
@@ -57,12 +58,12 @@ public class UnconfirmedSpendTest {
 
     @BeforeAll
     public static void setUpAll() {
-        System.setProperty(SparrowWallet.APP_HOME_PROPERTY, tempHome.toString());
+        testHome = TestHome.use(tempHome);
     }
 
     @AfterAll
     public static void tearDownAll() {
-        System.clearProperty(SparrowWallet.APP_HOME_PROPERTY);
+        testHome.restore();
     }
 
     @BeforeEach
