@@ -5,15 +5,17 @@ import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import org.jdbi.v3.sqlobject.config.RegisterRowMapper;
 import org.jdbi.v3.sqlobject.customizer.Bind;
-import org.jdbi.v3.sqlobject.customizer.BindList;
 import org.jdbi.v3.sqlobject.statement.GetGeneratedKeys;
+import org.jdbi.v3.sqlobject.statement.SqlBatch;
 import org.jdbi.v3.sqlobject.statement.SqlQuery;
 import org.jdbi.v3.sqlobject.statement.SqlUpdate;
 import org.jdbi.v3.sqlobject.statement.UseRowReducer;
 
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public interface WalletNodeDao {
     @SqlQuery("select walletNode.id, walletNode.derivationPath, walletNode.label, walletNode.parent, walletNode.addressData, walletNode.silentPaymentTweak, ?, " +
@@ -54,11 +56,14 @@ public interface WalletNodeDao {
     @SqlUpdate("delete from blockTransactionHashIndex where blockTransactionHashIndex.node in (select walletNode.id from walletNode where walletNode.wallet = ?) and blockTransactionHashIndex.spentBy is not null")
     void clearSpentHistory(long wallet);
 
-    @SqlUpdate("delete from blockTransactionHashIndex where node = :nodeId and id not in (<ids>)")
-    void deleteUnreferencedNodeTxos(@Bind("nodeId") Long nodeId, @BindList("ids") List<Long> ids);
+    @SqlQuery("select id from blockTransactionHashIndex where node = :nodeId")
+    List<Long> getNodeTxoIds(@Bind("nodeId") Long nodeId);
 
-    @SqlUpdate("delete from blockTransactionHashIndex where node = :nodeId and id not in (<ids>) and spentBy is not null")
-    void deleteUnreferencedNodeSpentTxos(@Bind("nodeId") Long nodeId, @BindList("ids") List<Long> ids);
+    @SqlQuery("select id from blockTransactionHashIndex where node = :nodeId and spentBy is not null")
+    List<Long> getNodeSpentTxoIds(@Bind("nodeId") Long nodeId);
+
+    @SqlBatch("delete from blockTransactionHashIndex where id = ?")
+    void deleteTxos(List<Long> ids);
 
     default void addWalletNodes(Wallet wallet) {
         for(WalletNode purposeNode : wallet.getPurposeNodes()) {
@@ -111,8 +116,22 @@ public interface WalletNodeDao {
     }
 
     default void deleteNodeTxosNotInList(WalletNode addressNode, List<Long> txoIds) {
-        deleteUnreferencedNodeSpentTxos(addressNode.getId(), txoIds);
-        deleteUnreferencedNodeTxos(addressNode.getId(), txoIds);
+        //Determine the rows to delete in memory rather than with "id not in (...)", which H2 evaluates as a linear scan of the list for every row of the node
+        //Rows referring to a spending row are deleted first, as before, so the spentBy foreign key is never violated
+        Set<Long> retainedIds = new HashSet<>(txoIds);
+        deleteTxos(getUnreferencedIds(getNodeSpentTxoIds(addressNode.getId()), retainedIds));
+        deleteTxos(getUnreferencedIds(getNodeTxoIds(addressNode.getId()), retainedIds));
+    }
+
+    private static List<Long> getUnreferencedIds(List<Long> nodeTxoIds, Set<Long> retainedIds) {
+        List<Long> unreferencedIds = new ArrayList<>();
+        for(Long id : nodeTxoIds) {
+            if(!retainedIds.contains(id)) {
+                unreferencedIds.add(id);
+            }
+        }
+
+        return unreferencedIds;
     }
 
     default void clearHistory(Wallet wallet) {
