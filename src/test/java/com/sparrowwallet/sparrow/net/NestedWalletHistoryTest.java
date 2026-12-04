@@ -213,11 +213,11 @@ public class NestedWalletHistoryTest {
     }
 
     /** The wallet BIP47 nests in the given wallet for payments from another wallet's payment code */
-    private static Wallet nestedWallet(Wallet wallet) throws MnemonicException {
+    public static Wallet nestedWallet(Wallet wallet) throws MnemonicException {
         return wallet.addChildWallet(softwareWallet(2).getPaymentCode(), ScriptType.P2WPKH, "payer");
     }
 
-    private static Wallet softwareWallet(int seed) throws MnemonicException {
+    public static Wallet softwareWallet(int seed) throws MnemonicException {
         Wallet wallet = new Wallet("test" + seed);
         wallet.setPolicyType(PolicyType.SINGLE_HD);
         wallet.setScriptType(ScriptType.P2WPKH);

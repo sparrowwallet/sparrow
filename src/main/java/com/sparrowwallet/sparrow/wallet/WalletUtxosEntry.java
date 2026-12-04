@@ -1,6 +1,7 @@
 package com.sparrowwallet.sparrow.wallet;
 
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
@@ -19,6 +20,7 @@ public class WalletUtxosEntry extends Entry {
         super(wallet, wallet.getName(), wallet.getWalletUtxos().entrySet().stream().map(entry -> new UtxoEntry(entry.getValue().getWallet(), entry.getKey(), HashIndexEntry.Type.OUTPUT, entry.getValue())).collect(Collectors.toList()));
         calculateDuplicates();
         calculateDust();
+        calculatePublicKeyExposure();
     }
 
     @Override
@@ -83,6 +85,25 @@ public class WalletUtxosEntry extends Entry {
                 utxoEntry.getHashIndex().getHash());
     }
 
+    /**
+     * Marks the utxos whose address public key is already onchain: the output script holds the key itself, or an earlier spend from the address revealed it
+     */
+    protected void calculatePublicKeyExposure() {
+        Map<WalletNode, Boolean> spentFromNodes = new HashMap<>();
+
+        for(Entry entry : getChildren()) {
+            UtxoEntry utxoEntry = (UtxoEntry)entry;
+            ScriptType scriptType = utxoEntry.getAddress().getScriptType();
+            if(scriptType == ScriptType.P2PK || scriptType == ScriptType.P2TR) {
+                utxoEntry.setPublicKeyExposure(UtxoEntry.PublicKeyExposure.SCRIPT_TYPE);
+            } else if(spentFromNodes.computeIfAbsent(utxoEntry.getNode(), node -> node.getTransactionOutputs().stream().anyMatch(BlockTransactionHashIndex::isSpent))) {
+                utxoEntry.setPublicKeyExposure(UtxoEntry.PublicKeyExposure.SPENT_FROM);
+            } else {
+                utxoEntry.setPublicKeyExposure(UtxoEntry.PublicKeyExposure.HIDDEN);
+            }
+        }
+    }
+
     public void updateUtxos() {
         List<Entry> current = getWallet().getWalletUtxos().entrySet().stream().map(entry -> new UtxoEntry(entry.getValue().getWallet(), entry.getKey(), HashIndexEntry.Type.OUTPUT, entry.getValue())).collect(Collectors.toList());
         List<Entry> previous = new ArrayList<>(getChildren());
@@ -97,6 +118,7 @@ public class WalletUtxosEntry extends Entry {
 
         calculateDuplicates();
         calculateDust();
+        calculatePublicKeyExposure();
     }
 
     public long getBalance() {

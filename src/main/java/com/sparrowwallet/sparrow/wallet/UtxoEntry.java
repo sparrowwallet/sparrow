@@ -60,18 +60,23 @@ public class UtxoEntry extends HashIndexEntry {
     }
 
     /**
-     * Defines whether this utxo shares it's address with another utxo in the wallet
+     * Defines whether this utxo shares it's address with another utxo in the wallet, may be a dust attack, and whether its address public key is exposed onchain
      */
     private ObjectProperty<AddressStatus> addressStatusProperty;
 
     public final void setDuplicateAddress(boolean value) {
         AddressStatus addressStatus = addressStatusProperty().get();
-        addressStatusProperty().set(new AddressStatus(value, addressStatus.dustAttack));
+        addressStatusProperty().set(new AddressStatus(value, addressStatus.dustAttack, addressStatus.publicKeyExposure));
     }
 
     public final void setDustAttack(boolean value) {
         AddressStatus addressStatus = addressStatusProperty().get();
-        addressStatusProperty().set(new AddressStatus(addressStatus.duplicate, value));
+        addressStatusProperty().set(new AddressStatus(addressStatus.duplicate, value, addressStatus.publicKeyExposure));
+    }
+
+    public final void setPublicKeyExposure(PublicKeyExposure value) {
+        AddressStatus addressStatus = addressStatusProperty().get();
+        addressStatusProperty().set(new AddressStatus(addressStatus.duplicate, addressStatus.dustAttack, value));
     }
 
     public final boolean isDuplicateAddress() {
@@ -80,19 +85,44 @@ public class UtxoEntry extends HashIndexEntry {
 
     public final ObjectProperty<AddressStatus> addressStatusProperty() {
         if(addressStatusProperty == null) {
-            addressStatusProperty = new SimpleObjectProperty<>(UtxoEntry.this, "addressStatus", new AddressStatus(false, false));
+            addressStatusProperty = new SimpleObjectProperty<>(UtxoEntry.this, "addressStatus", new AddressStatus(false, false, PublicKeyExposure.HIDDEN));
         }
 
         return addressStatusProperty;
     }
 
+    /**
+     * Whether the public key of this utxo's address is visible onchain, and so no longer protected by the hash in the output script
+     */
+    public enum PublicKeyExposure {
+        HIDDEN("Public key not exposed onchain"),
+        SPENT_FROM("Public key exposed: address has been spent from"),
+        SCRIPT_TYPE("Public key exposed: the output script contains the public key");
+
+        private final String description;
+
+        PublicKeyExposure(String description) {
+            this.description = description;
+        }
+
+        public boolean isExposed() {
+            return this != HIDDEN;
+        }
+
+        public String getDescription() {
+            return description;
+        }
+    }
+
     public class AddressStatus {
         private final boolean duplicate;
         private final boolean dustAttack;
+        private final PublicKeyExposure publicKeyExposure;
 
-        public AddressStatus(boolean duplicate, boolean dustAttack) {
+        public AddressStatus(boolean duplicate, boolean dustAttack, PublicKeyExposure publicKeyExposure) {
             this.duplicate = duplicate;
             this.dustAttack = dustAttack;
+            this.publicKeyExposure = publicKeyExposure;
         }
 
         public UtxoEntry getUtxoEntry() {
@@ -109,6 +139,10 @@ public class UtxoEntry extends HashIndexEntry {
 
         public boolean isDustAttack() {
             return dustAttack;
+        }
+
+        public PublicKeyExposure getPublicKeyExposure() {
+            return publicKeyExposure;
         }
     }
 

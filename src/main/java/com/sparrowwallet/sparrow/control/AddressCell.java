@@ -9,10 +9,12 @@ import com.sparrowwallet.sparrow.wallet.Entry;
 import com.sparrowwallet.sparrow.wallet.NodeEntry;
 import com.sparrowwallet.sparrow.wallet.UtxoEntry;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.ContentDisplay;
 import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Tooltip;
 import javafx.scene.control.TreeTableCell;
+import javafx.scene.layout.HBox;
 import javafx.util.Duration;
 import org.controlsfx.glyphfont.Glyph;
 
@@ -47,23 +49,34 @@ public class AddressCell extends TreeTableCell<Entry, UtxoEntry.AddressStatus> {
                         () -> new NodeEntry(utxoEntry.getWallet(), utxoEntry.getNode(), false), false, getTreeTableView()));
                 Tooltip tooltip = new Tooltip();
                 tooltip.setShowDelay(Duration.millis(250));
-                tooltip.setText(getTooltipText(utxoEntry, addressStatus.isDuplicate(), addressStatus.isDustAttack()));
+                tooltip.setText(getTooltipText(utxoEntry, addressStatus));
                 setTooltip(tooltip);
 
-                if(addressStatus.isDustAttack()) {
-                    setGraphic(getDustAttackHyperlink(utxoEntry));
-                } else if(addressStatus.isDuplicate()) {
-                    setGraphic(getDuplicateGlyph());
+                Node warning = addressStatus.isDustAttack() ? getDustAttackHyperlink(utxoEntry) : (addressStatus.isDuplicate() ? getDuplicateGlyph() : null);
+                //An address is usually exposed by spending one of several utxos it received, so the exposure is shown beside the duplicate warning rather than hidden by it
+                Glyph publicKeyExposed = addressStatus.getPublicKeyExposure().isExposed() ? getPublicKeyExposedGlyph() : null;
+                if(warning != null && publicKeyExposed != null) {
+                    HBox graphics = new HBox(4, warning, publicKeyExposed);
+                    graphics.setAlignment(Pos.CENTER_LEFT);
+                    setGraphic(graphics);
                 } else {
-                    setGraphic(null);
+                    setGraphic(warning != null ? warning : publicKeyExposed);
                 }
             }
         }
     }
 
-    private String getTooltipText(UtxoEntry utxoEntry, boolean duplicate, boolean dustAttack) {
-        return (utxoEntry.getNode().getWallet().isNested() ? utxoEntry.getNode().getWallet().getDisplayName() + " " : "" ) +
-                utxoEntry.getNode().toString() + (duplicate ? " (Duplicate address)" : (dustAttack ? " (Possible dust attack)" : ""));
+    private String getTooltipText(UtxoEntry utxoEntry, UtxoEntry.AddressStatus addressStatus) {
+        String text = (utxoEntry.getNode().getWallet().isNested() ? utxoEntry.getNode().getWallet().getDisplayName() + " " : "" ) +
+                utxoEntry.getNode().toString() + (addressStatus.isDuplicate() ? " (Duplicate address)" : (addressStatus.isDustAttack() ? " (Possible dust attack)" : ""));
+        return text + "\n" + addressStatus.getPublicKeyExposure().getDescription();
+    }
+
+    public static Glyph getPublicKeyExposedGlyph() {
+        Glyph publicKeyExposedGlyph = new Glyph(FontAwesome5.FONT_NAME, FontAwesome5.Glyph.KEY);
+        publicKeyExposedGlyph.getStyleClass().add("public-key-exposed");
+        publicKeyExposedGlyph.setFontSize(12);
+        return publicKeyExposedGlyph;
     }
 
     public static Glyph getDuplicateGlyph() {

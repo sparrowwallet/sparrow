@@ -271,14 +271,18 @@ public class WalletTransactionsEntryTest {
     }
 
     static Wallet testWallet() {
+        return testWallet(ScriptType.P2WPKH);
+    }
+
+    static Wallet testWallet(ScriptType scriptType) {
         Wallet wallet = new Wallet();
         wallet.setPolicyType(PolicyType.SINGLE_HD);
-        wallet.setScriptType(ScriptType.P2WPKH);
+        wallet.setScriptType(scriptType);
         Keystore keystore = new Keystore();
-        keystore.setKeyDerivation(new KeyDerivation("00000000", "m/84'/0'/0'"));
+        keystore.setKeyDerivation(new KeyDerivation("00000000", scriptType.getDefaultDerivationPath()));
         keystore.setExtendedPublicKey(ExtendedKey.fromDescriptor(TEST_XPUB));
         wallet.getKeystores().add(keystore);
-        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, wallet.getKeystores(), 1));
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, scriptType, wallet.getKeystores(), 1));
         wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 1);
         wallet.setStoredBlockHeight(HEIGHT);
 
