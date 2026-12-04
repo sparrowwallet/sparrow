@@ -30,7 +30,9 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(hashIndex.getLabel(), newValue)) {
                 hashIndex.setLabel(newValue);
-                EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                if(!isUpdatingLabel()) {
+                    EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                }
             }
         });
     }

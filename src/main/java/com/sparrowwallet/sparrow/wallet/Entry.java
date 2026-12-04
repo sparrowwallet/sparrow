@@ -11,6 +11,7 @@ public abstract class Entry {
     private final Wallet wallet;
     private final SimpleStringProperty labelProperty;
     private final ObservableList<Entry> children;
+    private boolean updatingLabel;
 
     public Entry(Wallet wallet, String label, List<Entry> entries) {
         this.wallet = wallet;
@@ -47,6 +48,14 @@ public abstract class Entry {
         return children;
     }
 
+    /**
+     * Whether the label is being set from a label change that has already been posted, as opposed to being edited. Posting it again would raise an
+     * event for every entry relabelled, each of which is handled by all the tables of the wallet.
+     */
+    protected boolean isUpdatingLabel() {
+        return updatingLabel;
+    }
+
     public abstract Long getValue();
 
     public abstract String getEntryType();
@@ -75,7 +84,12 @@ public abstract class Entry {
     private void updateLabels(Map<Object, List<Entry>> entriesByKey) {
         for(Entry entry : entriesByKey.getOrDefault(getLabelKey(), Collections.emptyList())) {
             if(this.equals(entry)) {
-                labelProperty.set(entry.getLabel());
+                updatingLabel = true;
+                try {
+                    labelProperty.set(entry.getLabel());
+                } finally {
+                    updatingLabel = false;
+                }
             }
         }
 

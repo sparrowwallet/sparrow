@@ -44,7 +44,9 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(blockTransaction.getLabel(), newValue)) {
                 blockTransaction.setLabel(newValue);
-                EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                if(!isUpdatingLabel()) {
+                    EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                }
             }
         });
 

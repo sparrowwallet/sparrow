@@ -26,7 +26,9 @@ public class NodeEntry extends Entry implements Comparable<NodeEntry> {
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(node.getLabel(), newValue)) {
                 node.setLabel(newValue);
-                EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                if(!isUpdatingLabel()) {
+                    EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
+                }
             }
         });
     }
