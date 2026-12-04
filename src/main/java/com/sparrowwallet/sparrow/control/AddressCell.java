@@ -66,8 +66,7 @@ public class AddressCell extends TreeTableCell<Entry, UtxoEntry.AddressStatus> {
     private String getTooltipText(UtxoEntry utxoEntry, UtxoEntry.AddressStatus addressStatus) {
         String text = (utxoEntry.getNode().getWallet().isNested() ? utxoEntry.getNode().getWallet().getDisplayName() + " " : "" ) +
                 utxoEntry.getNode().toString() + (addressStatus.isDuplicate() ? " (Duplicate address)" : (addressStatus.isDustAttack() ? " (Possible dust attack)" : ""));
-        UtxoEntry.PublicKeyExposure publicKeyExposure = addressStatus.getPublicKeyExposure();
-        return publicKeyExposure.isExposed() ? text + "\n" + publicKeyExposure.getDescription() : text;
+        return text + "\n" + addressStatus.getPublicKeyExposure().getDescription();
     }
 
     public static Glyph getPublicKeyExposedGlyph() {

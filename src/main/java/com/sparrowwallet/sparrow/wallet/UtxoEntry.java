@@ -95,7 +95,7 @@ public class UtxoEntry extends HashIndexEntry {
      * Whether the public key of this utxo's address is visible onchain, and so no longer protected by the hash in the output script
      */
     public enum PublicKeyExposure {
-        HIDDEN(null),
+        HIDDEN("Public key not exposed onchain"),
         SPENT_FROM("Public key exposed: address has been spent from"),
         SCRIPT_TYPE("Public key exposed: the output script contains the public key");
 
