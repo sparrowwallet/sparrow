@@ -65,6 +65,12 @@ public interface WalletNodeDao {
     @SqlBatch("delete from blockTransactionHashIndex where id = ?")
     void deleteTxos(List<Long> ids);
 
+    @SqlUpdate("delete from blockTransactionHashIndex where node = ?")
+    void deleteNodeTxos(Long nodeId);
+
+    @SqlUpdate("delete from blockTransactionHashIndex where node = ? and spentBy is not null")
+    void deleteNodeSpentTxos(Long nodeId);
+
     default void addWalletNodes(Wallet wallet) {
         for(WalletNode purposeNode : wallet.getPurposeNodes()) {
             long purposeNodeId = insertWalletNode(purposeNode.getDerivationPath(), truncate(purposeNode.getLabel()), wallet.getId(), null, null, null);
@@ -119,8 +125,22 @@ public interface WalletNodeDao {
         //Determine the rows to delete in memory rather than with "id not in (...)", which H2 evaluates as a linear scan of the list for every row of the node
         //Rows referring to a spending row are deleted first, as before, so the spentBy foreign key is never violated
         Set<Long> retainedIds = new HashSet<>(txoIds);
-        deleteTxos(getUnreferencedIds(getNodeSpentTxoIds(addressNode.getId()), retainedIds));
-        deleteTxos(getUnreferencedIds(getNodeTxoIds(addressNode.getId()), retainedIds));
+        List<Long> spentTxoIds = getNodeSpentTxoIds(addressNode.getId());
+        List<Long> unreferencedSpentIds = getUnreferencedIds(spentTxoIds, retainedIds);
+        //Where no row is retained, as for a node with newly fetched outputs, all are deleted with a single statement
+        if(unreferencedSpentIds.size() == spentTxoIds.size()) {
+            deleteNodeSpentTxos(addressNode.getId());
+        } else {
+            deleteTxos(unreferencedSpentIds);
+        }
+
+        List<Long> nodeTxoIds = getNodeTxoIds(addressNode.getId());
+        List<Long> unreferencedIds = getUnreferencedIds(nodeTxoIds, retainedIds);
+        if(unreferencedIds.size() == nodeTxoIds.size()) {
+            deleteNodeTxos(addressNode.getId());
+        } else {
+            deleteTxos(unreferencedIds);
+        }
     }
 
     private static List<Long> getUnreferencedIds(List<Long> nodeTxoIds, Set<Long> retainedIds) {
