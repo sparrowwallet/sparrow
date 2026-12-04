@@ -26,9 +26,7 @@ public class NodeEntry extends Entry implements Comparable<NodeEntry> {
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(node.getLabel(), newValue)) {
                 node.setLabel(newValue);
-                if(!isUpdatingLabel()) {
-                    EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
-                }
+                EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
             }
         });
     }
@@ -58,6 +56,11 @@ public class NodeEntry extends Entry implements Comparable<NodeEntry> {
         return !node.getChildren().isEmpty() ?
                 node.getChildren().stream().filter(childNode -> !Config.get().isHideEmptyUsedAddresses() || childNode.getTransactionOutputs().isEmpty() || !childNode.getUnspentTransactionOutputs().isEmpty()).map(childNode -> new NodeEntry(wallet, childNode)).collect(Collectors.toList()) :
                 node.getTransactionOutputs().stream().map(txo -> new HashIndexEntry(wallet, txo, HashIndexEntry.Type.OUTPUT, node.getKeyPurpose())).collect(Collectors.toList());
+    }
+
+    @Override
+    protected String getUpdatedLabel(Entry entry) {
+        return entry instanceof NodeEntry nodeEntry && nodeEntry.node == node ? node.getLabel() : entry.getLabel();
     }
 
     @Override

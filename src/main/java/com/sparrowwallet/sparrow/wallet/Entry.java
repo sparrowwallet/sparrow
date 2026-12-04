@@ -11,7 +11,6 @@ public abstract class Entry {
     private final Wallet wallet;
     private final SimpleStringProperty labelProperty;
     private final ObservableList<Entry> children;
-    private boolean updatingLabel;
 
     public Entry(Wallet wallet, String label, List<Entry> entries) {
         this.wallet = wallet;
@@ -48,14 +47,6 @@ public abstract class Entry {
         return children;
     }
 
-    /**
-     * Whether the label is being set from a label change that has already been posted, as opposed to being edited. Posting it again would raise an
-     * event for every entry relabelled, each of which is handled by all the tables of the wallet.
-     */
-    protected boolean isUpdatingLabel() {
-        return updatingLabel;
-    }
-
     public abstract Long getValue();
 
     public abstract String getEntryType();
@@ -84,18 +75,22 @@ public abstract class Entry {
     private void updateLabels(Map<Object, List<Entry>> entriesByKey) {
         for(Entry entry : entriesByKey.getOrDefault(getLabelKey(), Collections.emptyList())) {
             if(this.equals(entry)) {
-                updatingLabel = true;
-                try {
-                    labelProperty.set(entry.getLabel());
-                } finally {
-                    updatingLabel = false;
-                }
+                labelProperty.set(getUpdatedLabel(entry));
             }
         }
 
         for(Entry child : getChildren()) {
             child.updateLabels(entriesByKey);
         }
+    }
+
+    /**
+     * The label to show for a changed entry equal to this one. An entry for the same object as this one overrides this to return the label that object
+     * now holds: it is the label of the changed entry unless the object has been relabelled since, in which case setting the older label would have
+     * this entry write it back and post a label change of its own, for every entry so relabelled.
+     */
+    protected String getUpdatedLabel(Entry entry) {
+        return entry.getLabel();
     }
 
     //Entries are equal across nested wallets and regardless of child count, so they are grouped by what they label and compared within each group

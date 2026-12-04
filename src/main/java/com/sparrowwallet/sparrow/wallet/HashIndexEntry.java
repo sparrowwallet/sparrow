@@ -30,9 +30,7 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(hashIndex.getLabel(), newValue)) {
                 hashIndex.setLabel(newValue);
-                if(!isUpdatingLabel()) {
-                    EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
-                }
+                EventManager.get().post(new WalletEntryLabelsChangedEvent(wallet, this));
             }
         });
     }
@@ -71,6 +69,11 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
 
     public boolean isSpendable() {
         return !isSpent() && (hashIndex.getHeight() > 0 || Config.get().isIncludeMempoolOutputs()) && (hashIndex.getStatus() == null || hashIndex.getStatus() != Status.FROZEN);
+    }
+
+    @Override
+    protected String getUpdatedLabel(Entry entry) {
+        return entry instanceof HashIndexEntry hashIndexEntry && hashIndexEntry.hashIndex == hashIndex ? hashIndex.getLabel() : entry.getLabel();
     }
 
     @Override

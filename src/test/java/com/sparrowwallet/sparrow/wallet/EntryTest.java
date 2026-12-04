@@ -119,14 +119,44 @@ public class EntryTest {
             addressesRoot.updateLabels(changed);
             assertEquals(0, listener.events.size());
 
+            //The later labels are kept, and shown
+            assertEquals("Invoice", received.getLabel());
+            assertEquals("Invoice (received)", output.getLabel());
+            assertEquals("Invoice", node.getLabel());
             TransactionEntry receivedEntry = transactionEntry(transactionsRoot, received);
-            assertEquals("Payment", receivedEntry.getLabel());
-            assertEquals("Payment (received)", receivedEntry.getChildren().getFirst().getLabel());
-            assertEquals("Payment", nodeEntry(addressesRoot, node).getLabel());
+            assertEquals("Invoice", receivedEntry.getLabel());
+            assertEquals("Invoice (received)", receivedEntry.getChildren().getFirst().getLabel());
+            assertEquals("Invoice", nodeEntry(addressesRoot, node).getLabel());
 
             //Editing a label still posts the change
             receivedEntry.labelProperty().set("Edited");
             assertEquals("Edited", received.getLabel());
+            assertEquals(1, listener.events.size());
+            assertEquals(List.of(receivedEntry), new ArrayList<>(listener.events.getFirst().getEntries()));
+        } finally {
+            EventManager.get().unregister(listener);
+        }
+    }
+
+    @Test
+    public void changedEntryForAnotherObjectIsPosted() {
+        Wallet wallet = testWallet();
+        BlockTransaction received = receive(wallet, 0, 100000L);
+        WalletTransactionsEntry transactionsRoot = new WalletTransactionsEntry(wallet);
+
+        //An equal transaction held by another wallet, as a nested wallet holds its own
+        BlockTransaction other = new BlockTransaction(received.getHash(), received.getHeight(), received.getDate(), received.getFee(), received.getTransaction());
+        other.setLabel("Payment");
+        assertEquals(received, other);
+
+        LabelListener listener = new LabelListener();
+        EventManager.get().register(listener);
+        try {
+            transactionsRoot.updateLabels(List.of(new TransactionEntry(wallet, other, Collections.emptyMap(), Collections.emptyMap())));
+
+            TransactionEntry receivedEntry = transactionEntry(transactionsRoot, received);
+            assertEquals("Payment", receivedEntry.getLabel());
+            assertEquals("Payment", received.getLabel());
             assertEquals(1, listener.events.size());
             assertEquals(List.of(receivedEntry), new ArrayList<>(listener.events.getFirst().getEntries()));
         } finally {
