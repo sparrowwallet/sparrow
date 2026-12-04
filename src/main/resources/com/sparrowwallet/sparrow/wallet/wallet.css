@@ -147,6 +147,10 @@
     -fx-text-fill: rgb(238, 210, 2);
 }
 
+.public-key-exposed {
+    -fx-text-fill: #a0a1a7;
+}
+
 .unused-check {
     -fx-text-fill: #50a14f;
 }

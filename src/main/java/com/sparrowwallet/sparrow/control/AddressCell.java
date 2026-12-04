@@ -47,13 +47,15 @@ public class AddressCell extends TreeTableCell<Entry, UtxoEntry.AddressStatus> {
                         () -> new NodeEntry(utxoEntry.getWallet(), utxoEntry.getNode(), false), false, getTreeTableView()));
                 Tooltip tooltip = new Tooltip();
                 tooltip.setShowDelay(Duration.millis(250));
-                tooltip.setText(getTooltipText(utxoEntry, addressStatus.isDuplicate(), addressStatus.isDustAttack()));
+                tooltip.setText(getTooltipText(utxoEntry, addressStatus));
                 setTooltip(tooltip);
 
                 if(addressStatus.isDustAttack()) {
                     setGraphic(getDustAttackHyperlink(utxoEntry));
                 } else if(addressStatus.isDuplicate()) {
                     setGraphic(getDuplicateGlyph());
+                } else if(addressStatus.getPublicKeyExposure().isExposed()) {
+                    setGraphic(getPublicKeyExposedGlyph());
                 } else {
                     setGraphic(null);
                 }
@@ -61,9 +63,18 @@ public class AddressCell extends TreeTableCell<Entry, UtxoEntry.AddressStatus> {
         }
     }
 
-    private String getTooltipText(UtxoEntry utxoEntry, boolean duplicate, boolean dustAttack) {
-        return (utxoEntry.getNode().getWallet().isNested() ? utxoEntry.getNode().getWallet().getDisplayName() + " " : "" ) +
-                utxoEntry.getNode().toString() + (duplicate ? " (Duplicate address)" : (dustAttack ? " (Possible dust attack)" : ""));
+    private String getTooltipText(UtxoEntry utxoEntry, UtxoEntry.AddressStatus addressStatus) {
+        String text = (utxoEntry.getNode().getWallet().isNested() ? utxoEntry.getNode().getWallet().getDisplayName() + " " : "" ) +
+                utxoEntry.getNode().toString() + (addressStatus.isDuplicate() ? " (Duplicate address)" : (addressStatus.isDustAttack() ? " (Possible dust attack)" : ""));
+        UtxoEntry.PublicKeyExposure publicKeyExposure = addressStatus.getPublicKeyExposure();
+        return publicKeyExposure.isExposed() ? text + "\n" + publicKeyExposure.getDescription() : text;
+    }
+
+    public static Glyph getPublicKeyExposedGlyph() {
+        Glyph publicKeyExposedGlyph = new Glyph(FontAwesome5.FONT_NAME, FontAwesome5.Glyph.LOCK_OPEN);
+        publicKeyExposedGlyph.getStyleClass().add("public-key-exposed");
+        publicKeyExposedGlyph.setFontSize(12);
+        return publicKeyExposedGlyph;
     }
 
     public static Glyph getDuplicateGlyph() {
