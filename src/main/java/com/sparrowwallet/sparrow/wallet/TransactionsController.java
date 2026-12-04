@@ -178,8 +178,8 @@ public class TransactionsController extends WalletFormController implements Init
     @Subscribe
     public void walletEntryLabelChanged(WalletEntryLabelsChangedEvent event) {
         if(event.fromThisOrNested(walletForm.getWallet())) {
+            //The balance chart shows no labels, and redrawing it for every label event freezes the ui where many follow each other
             transactionsTable.updateLabels(event.getEntries());
-            balanceChart.update(getWalletForm().getWalletTransactionsEntry());
         }
     }
 

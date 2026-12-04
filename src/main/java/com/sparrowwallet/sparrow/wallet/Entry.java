@@ -75,13 +75,22 @@ public abstract class Entry {
     private void updateLabels(Map<Object, List<Entry>> entriesByKey) {
         for(Entry entry : entriesByKey.getOrDefault(getLabelKey(), Collections.emptyList())) {
             if(this.equals(entry)) {
-                labelProperty.set(entry.getLabel());
+                labelProperty.set(getUpdatedLabel(entry));
             }
         }
 
         for(Entry child : getChildren()) {
             child.updateLabels(entriesByKey);
         }
+    }
+
+    /**
+     * The label to show for a changed entry equal to this one. An entry for the same object as this one overrides this to return the label that object
+     * now holds: it is the label of the changed entry unless the object has been relabelled since, in which case setting the older label would have
+     * this entry write it back and post a label change of its own, for every entry so relabelled.
+     */
+    protected String getUpdatedLabel(Entry entry) {
+        return entry.getLabel();
     }
 
     //Entries are equal across nested wallets and regardless of child count, so they are grouped by what they label and compared within each group

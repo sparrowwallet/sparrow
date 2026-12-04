@@ -6,13 +6,17 @@ import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
+import com.google.common.eventbus.Subscribe;
+import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.TestHome;
+import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -85,6 +89,88 @@ public class EntryTest {
         transactionsRoot.updateLabels(List.of(new TransactionEntry(otherWallet, received, Collections.emptyMap(), Collections.emptyMap())));
 
         assertNull(transactionEntry(transactionsRoot, received).getLabel());
+    }
+
+    @Test
+    public void relabelledEntriesAreNotPostedAgain() {
+        Wallet wallet = testWallet();
+        BlockTransaction received = receive(wallet, 0, 100000L);
+        WalletNode node = receiveNode(wallet, 0);
+        BlockTransactionHashIndex output = node.getTransactionOutputs().iterator().next();
+
+        WalletTransactionsEntry transactionsRoot = new WalletTransactionsEntry(wallet);
+        NodeEntry addressesRoot = new NodeEntry(wallet, wallet.getNode(KeyPurpose.RECEIVE));
+
+        received.setLabel("Payment");
+        output.setLabel("Payment (received)");
+        node.setLabel("Payment");
+        List<Entry> changed = List.of(new TransactionEntry(wallet, received, Collections.emptyMap(), Collections.emptyMap()),
+                new HashIndexEntry(wallet, output, HashIndexEntry.Type.OUTPUT, KeyPurpose.RECEIVE), new NodeEntry(wallet, node, false));
+
+        //Relabelled before the change above is handled, as where a transaction is labelled from both its address and the transaction tab it was sent from
+        received.setLabel("Invoice");
+        output.setLabel("Invoice (received)");
+        node.setLabel("Invoice");
+
+        LabelListener listener = new LabelListener();
+        EventManager.get().register(listener);
+        try {
+            transactionsRoot.updateLabels(changed);
+            addressesRoot.updateLabels(changed);
+            assertEquals(0, listener.events.size());
+
+            //The later labels are kept, and shown
+            assertEquals("Invoice", received.getLabel());
+            assertEquals("Invoice (received)", output.getLabel());
+            assertEquals("Invoice", node.getLabel());
+            TransactionEntry receivedEntry = transactionEntry(transactionsRoot, received);
+            assertEquals("Invoice", receivedEntry.getLabel());
+            assertEquals("Invoice (received)", receivedEntry.getChildren().getFirst().getLabel());
+            assertEquals("Invoice", nodeEntry(addressesRoot, node).getLabel());
+
+            //Editing a label still posts the change
+            receivedEntry.labelProperty().set("Edited");
+            assertEquals("Edited", received.getLabel());
+            assertEquals(1, listener.events.size());
+            assertEquals(List.of(receivedEntry), new ArrayList<>(listener.events.getFirst().getEntries()));
+        } finally {
+            EventManager.get().unregister(listener);
+        }
+    }
+
+    @Test
+    public void changedEntryForAnotherObjectIsPosted() {
+        Wallet wallet = testWallet();
+        BlockTransaction received = receive(wallet, 0, 100000L);
+        WalletTransactionsEntry transactionsRoot = new WalletTransactionsEntry(wallet);
+
+        //An equal transaction held by another wallet, as a nested wallet holds its own
+        BlockTransaction other = new BlockTransaction(received.getHash(), received.getHeight(), received.getDate(), received.getFee(), received.getTransaction());
+        other.setLabel("Payment");
+        assertEquals(received, other);
+
+        LabelListener listener = new LabelListener();
+        EventManager.get().register(listener);
+        try {
+            transactionsRoot.updateLabels(List.of(new TransactionEntry(wallet, other, Collections.emptyMap(), Collections.emptyMap())));
+
+            TransactionEntry receivedEntry = transactionEntry(transactionsRoot, received);
+            assertEquals("Payment", receivedEntry.getLabel());
+            assertEquals("Payment", received.getLabel());
+            assertEquals(1, listener.events.size());
+            assertEquals(List.of(receivedEntry), new ArrayList<>(listener.events.getFirst().getEntries()));
+        } finally {
+            EventManager.get().unregister(listener);
+        }
+    }
+
+    private static class LabelListener {
+        private final List<WalletEntryLabelsChangedEvent> events = new ArrayList<>();
+
+        @Subscribe
+        public void walletEntryLabelsChanged(WalletEntryLabelsChangedEvent event) {
+            events.add(event);
+        }
     }
 
     private static TransactionEntry transactionEntry(WalletTransactionsEntry root, BlockTransaction blockTransaction) {
