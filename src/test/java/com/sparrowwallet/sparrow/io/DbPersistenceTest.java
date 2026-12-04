@@ -10,6 +10,7 @@ import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
@@ -19,6 +20,7 @@ import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
 import com.sparrowwallet.sparrow.io.db.DbPersistence;
 import com.sparrowwallet.sparrow.wallet.NodeEntry;
@@ -42,6 +44,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -682,6 +685,93 @@ public class DbPersistenceTest {
             Assertions.assertEquals("Second", labels.get(1));
         } finally {
             reopened.closeAndWait();
+        }
+    }
+
+    @Test
+    public void removedTransactionOutputsAreDeletedOnUpdate() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("History." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("History");
+        storage.saveWallet(wallet);
+
+        WalletNode node = new WalletNode(wallet, KeyPurpose.RECEIVE, 0);
+        wallet.getNode(KeyPurpose.RECEIVE).getChildren().add(node);
+
+        BlockTransactionHashIndex unspent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {1}), 100, null, null, 0, 1000);
+        BlockTransactionHashIndex removedSpent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {2}), 101, null, null, 1, 2000,
+                new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {3}), 102, null, null, 0, 2000));
+        BlockTransactionHashIndex retainedSpent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {4}), 103, null, null, 0, 3000,
+                new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {5}), 104, null, null, 2, 3000));
+
+        node.setTransactionOutputs(new TreeSet<>(List.of(unspent, removedSpent, retainedSpent)));
+        ((DbPersistence)persistence).walletHistoryChanged(new WalletHistoryChangedEvent(wallet, storage, List.of(node), List.of()));
+        persistence.updateWallet(storage, wallet);
+        storage.closeAndWait();
+
+        //Drop an unspent output and a spent output along with the row recording its spend, as a reorg or replacement would
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            WalletNode loadedNode = loaded.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 0).findFirst().orElseThrow();
+            Assertions.assertEquals(Set.of(unspent, removedSpent, retainedSpent), loadedNode.getTransactionOutputs());
+
+            loadedNode.setTransactionOutputs(loadedNode.getTransactionOutputs().stream().filter(retainedSpent::equals).collect(Collectors.toCollection(TreeSet::new)));
+            ((DbPersistence)reopenedPersistence).walletHistoryChanged(new WalletHistoryChangedEvent(loaded, reopened, List.of(loadedNode), List.of()));
+            reopenedPersistence.updateWallet(reopened, loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+            WalletNode loadedNode = loaded.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 0).findFirst().orElseThrow();
+            Assertions.assertEquals(Set.of(retainedSpent), loadedNode.getTransactionOutputs());
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    @Test
+    public void replacedTransactionOutputsAreDeletedOnUpdate() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Replaced." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Replaced");
+        storage.saveWallet(wallet);
+
+        WalletNode node = new WalletNode(wallet, KeyPurpose.RECEIVE, 0);
+        wallet.getNode(KeyPurpose.RECEIVE).getChildren().add(node);
+
+        BlockTransactionHashIndex unspent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {1}), 100, null, null, 0, 1000);
+        BlockTransactionHashIndex spent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {2}), 101, null, null, 1, 2000,
+                new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {3}), 102, null, null, 0, 2000));
+        node.setTransactionOutputs(new TreeSet<>(List.of(unspent, spent)));
+        ((DbPersistence)persistence).walletHistoryChanged(new WalletHistoryChangedEvent(wallet, storage, List.of(node), List.of()));
+        persistence.updateWallet(storage, wallet);
+
+        //Newly fetched outputs have no ids, so none of the stored rows are retained
+        BlockTransactionHashIndex fetchedSpent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {2}), 101, null, null, 1, 2000,
+                new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {3}), 102, null, null, 0, 2000));
+        BlockTransactionHashIndex fetchedUnspent = new BlockTransactionHashIndex(Sha256Hash.of(new byte[] {6}), 105, null, null, 0, 4000);
+        node.setTransactionOutputs(new TreeSet<>(List.of(fetchedSpent, fetchedUnspent)));
+        ((DbPersistence)persistence).walletHistoryChanged(new WalletHistoryChangedEvent(wallet, storage, List.of(node), List.of()));
+        persistence.updateWallet(storage, wallet);
+        storage.closeAndWait();
+
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+            WalletNode loadedNode = loaded.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 0).findFirst().orElseThrow();
+            Assertions.assertEquals(Set.of(fetchedSpent, fetchedUnspent), loadedNode.getTransactionOutputs());
+            Assertions.assertTrue(loadedNode.getTransactionOutputs().stream().filter(fetchedSpent::equals).findFirst().orElseThrow().isSpent());
+        } finally {
+            verified.closeAndWait();
         }
     }
 
