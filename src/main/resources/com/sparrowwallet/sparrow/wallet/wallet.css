@@ -148,7 +148,7 @@
 }
 
 .public-key-exposed {
-    -fx-text-fill: #a0a1a7;
+    -fx-text-fill: #e67e00;
 }
 
 .unused-check {

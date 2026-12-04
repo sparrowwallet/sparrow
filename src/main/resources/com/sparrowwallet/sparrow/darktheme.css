@@ -219,7 +219,7 @@ HorizontalHeaderColumn > TableColumnHeader.column-header.table-column{
 }
 
 .root .public-key-exposed {
-    -fx-text-fill: #7f848e;
+    -fx-text-fill: #f08c00;
 }
 
 .root .script-nest { -fx-fill: #565c64 }
