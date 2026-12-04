@@ -101,6 +101,53 @@ public class RecursiveTreeItemTest {
         assertItems(rootItem, root);
     }
 
+    @Test
+    public void childrenAreReplacedInPlace() {
+        Item root = new Item("root");
+        for(int i = 0; i < 10; i++) {
+            root.getChildren().add(new Item(Integer.toString(i)));
+        }
+        RecursiveTreeItem<Item> rootItem = new RecursiveTreeItem<>(root, Item::getChildren);
+
+        root.getChildren().set(4, new Item("replaced"));
+        assertItems(rootItem, root);
+        Assertions.assertEquals("replaced", getNames(rootItem).get(4));
+
+        //A child replaced by itself is kept
+        root.getChildren().set(6, root.getChildren().get(6));
+        assertItems(rootItem, root);
+
+        root.getChildren().subList(2, 5).clear();
+        root.getChildren().addAll(2, List.of(new Item("x"), new Item("y")));
+        assertItems(rootItem, root);
+
+        //Some of the children are kept, at other positions
+        List<Item> kept = new ArrayList<>(root.getChildren().subList(3, 7));
+        kept.addFirst(new Item("before"));
+        kept.add(new Item("after"));
+        root.getChildren().setAll(kept);
+        assertItems(rootItem, root);
+    }
+
+    @Test
+    public void scatteredChildrenAreRemoved() {
+        Item root = new Item("root");
+        List<Item> items = new ArrayList<>();
+        for(int i = 0; i < 20000; i++) {
+            items.add(new Item(Integer.toString(i)));
+        }
+        root.getChildren().addAll(items);
+        RecursiveTreeItem<Item> rootItem = new RecursiveTreeItem<>(root, Item::getChildren);
+
+        List<Item> removed = new ArrayList<>();
+        for(int i = 0; i < items.size(); i += 2) {
+            removed.add(items.get(i));
+        }
+        root.getChildren().removeAll(removed);
+        Assertions.assertEquals(10000, rootItem.getChildren().size());
+        assertItems(rootItem, root);
+    }
+
     private static void assertItems(TreeItem<Item> treeItem, Item item) {
         Assertions.assertEquals(item.getChildren().size(), treeItem.getChildren().size());
         for(int i = 0; i < item.getChildren().size(); i++) {

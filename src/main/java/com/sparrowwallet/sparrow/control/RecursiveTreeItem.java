@@ -46,10 +46,23 @@ public class RecursiveTreeItem<T> extends TreeItem<T> {
                 new RecursiveTreeItem<>(child, this.graphicsFactory, childrenFactory)));
 
         children.addListener((ListChangeListener<T>) change -> {
-            while(change.next()){
+            //Children are removed and added in bulk, as doing so one at a time is quadratic in their number
+            //Each item was created from the child it holds, so the removed children are matched by identity
+            Set<T> removed = Collections.newSetFromMap(new IdentityHashMap<>());
+            while(change.next()) {
+                if(change.wasRemoved()) {
+                    removed.addAll(change.getRemoved());
+                }
+            }
 
-                if(change.wasAdded()){
-                    //Children are added and removed in bulk, as doing so one at a time is quadratic in their number
+            //Removing first leaves the children at the positions the additions are reported for, and keeps a child that is both removed and added
+            if(!removed.isEmpty()) {
+                RecursiveTreeItem.this.getChildren().removeIf(treeItem -> removed.contains(treeItem.getValue()));
+            }
+
+            change.reset();
+            while(change.next()) {
+                if(change.wasAdded()) {
                     List<TreeItem<T>> addedItems = new ArrayList<>(change.getAddedSize());
                     for(T added : change.getAddedSubList()) {
                         addedItems.add(new RecursiveTreeItem<>(added, this.graphicsFactory, childrenFactory));
@@ -61,14 +74,6 @@ public class RecursiveTreeItem<T> extends TreeItem<T> {
                         RecursiveTreeItem.this.getChildren().addAll(change.getFrom(), addedItems);
                     }
                 }
-
-                if(change.wasRemoved()){
-                    //Each item was created from the child it holds, so the removed children are matched by identity
-                    Set<T> removed = Collections.newSetFromMap(new IdentityHashMap<>());
-                    removed.addAll(change.getRemoved());
-                    RecursiveTreeItem.this.getChildren().removeIf(treeItem -> removed.contains(treeItem.getValue()));
-                }
-
             }
         });
     }
