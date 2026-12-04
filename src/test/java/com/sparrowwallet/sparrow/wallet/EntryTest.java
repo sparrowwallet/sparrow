@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -21,6 +22,8 @@ import static com.sparrowwallet.sparrow.wallet.WalletTransactionsEntryTest.recei
 import static com.sparrowwallet.sparrow.wallet.WalletTransactionsEntryTest.testWallet;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * A label change arrives as entries built outside the tables, which relabel the matching entries held in each table's tree.
@@ -85,6 +88,36 @@ public class EntryTest {
         transactionsRoot.updateLabels(List.of(new TransactionEntry(otherWallet, received, Collections.emptyMap(), Collections.emptyMap())));
 
         assertNull(transactionEntry(transactionsRoot, received).getLabel());
+    }
+
+    @Test
+    public void updatedUtxosAreAddedAndRemoved() {
+        Wallet wallet = testWallet();
+        receive(wallet, 0, 100000L);
+        receive(wallet, 1, 200000L);
+        receive(wallet, 2, 300000L);
+        WalletUtxosEntry utxosRoot = new WalletUtxosEntry(wallet);
+        List<Entry> initial = new ArrayList<>(utxosRoot.getChildren());
+        assertEquals(3, initial.size());
+
+        //Unchanged utxos keep their entries
+        utxosRoot.updateUtxos();
+        assertEquals(initial, new ArrayList<>(utxosRoot.getChildren()));
+        for(int i = 0; i < initial.size(); i++) {
+            assertSame(initial.get(i), utxosRoot.getChildren().get(i));
+        }
+
+        BlockTransactionHashIndex removed = receiveNode(wallet, 1).getTransactionOutputs().iterator().next();
+        receiveNode(wallet, 1).getTransactionOutputs().clear();
+        receive(wallet, 3, 400000L);
+        BlockTransactionHashIndex added = receiveNode(wallet, 3).getTransactionOutputs().iterator().next();
+        utxosRoot.updateUtxos();
+
+        List<BlockTransactionHashIndex> utxos = utxosRoot.getChildren().stream().map(entry -> ((UtxoEntry)entry).getHashIndex()).toList();
+        assertEquals(3, utxos.size());
+        assertTrue(utxos.stream().noneMatch(utxo -> utxo == removed));
+        assertSame(added, utxos.getLast());
+        assertTrue(utxosRoot.getChildren().containsAll(initial.stream().filter(entry -> ((UtxoEntry)entry).getHashIndex() != removed).toList()));
     }
 
     private static TransactionEntry transactionEntry(WalletTransactionsEntry root, BlockTransaction blockTransaction) {
