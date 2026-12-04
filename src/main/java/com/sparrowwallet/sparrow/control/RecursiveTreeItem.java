@@ -6,8 +6,7 @@ import javafx.scene.Node;
 import javafx.scene.control.TreeItem;
 import javafx.util.Callback;
 
-import java.util.List;
-import java.util.stream.Collectors;
+import java.util.*;
 
 public class RecursiveTreeItem<T> extends TreeItem<T> {
     private final Callback<T, ObservableList<T>> childrenFactory;
@@ -50,23 +49,24 @@ public class RecursiveTreeItem<T> extends TreeItem<T> {
             while(change.next()){
 
                 if(change.wasAdded()){
+                    //Children are added and removed in bulk, as doing so one at a time is quadratic in their number
+                    List<TreeItem<T>> addedItems = new ArrayList<>(change.getAddedSize());
+                    for(T added : change.getAddedSubList()) {
+                        addedItems.add(new RecursiveTreeItem<>(added, this.graphicsFactory, childrenFactory));
+                    }
+
                     if(change.getFrom() >= RecursiveTreeItem.this.getChildren().size()) {
-                        change.getAddedSubList().forEach(t-> RecursiveTreeItem.this.getChildren().add(new RecursiveTreeItem<>(t, this.graphicsFactory, childrenFactory)));
+                        RecursiveTreeItem.this.getChildren().addAll(addedItems);
                     } else {
-                        change.getAddedSubList().forEach(t-> RecursiveTreeItem.this.getChildren().add(change.getFrom(), new RecursiveTreeItem<>(t, this.graphicsFactory, childrenFactory)));
+                        RecursiveTreeItem.this.getChildren().addAll(change.getFrom(), addedItems);
                     }
                 }
 
                 if(change.wasRemoved()){
-                    change.getRemoved().forEach(t->{
-                        final List<TreeItem<T>> itemsToRemove = RecursiveTreeItem.this
-                                .getChildren()
-                                .stream()
-                                .filter(treeItem -> treeItem.getValue().equals(t))
-                                .collect(Collectors.toList());
-
-                        RecursiveTreeItem.this.getChildren().removeAll(itemsToRemove);
-                    });
+                    //Each item was created from the child it holds, so the removed children are matched by identity
+                    Set<T> removed = Collections.newSetFromMap(new IdentityHashMap<>());
+                    removed.addAll(change.getRemoved());
+                    RecursiveTreeItem.this.getChildren().removeIf(treeItem -> removed.contains(treeItem.getValue()));
                 }
 
             }
