@@ -91,26 +91,18 @@ public class WalletUtxosEntry extends Entry {
         getChildren().addAll(entriesAdded);
 
         List<Entry> entriesRemoved = getEntriesNotIn(previous, current);
-        getChildren().removeAll(entriesRemoved);
+        getChildren().removeAll(new HashSet<>(entriesRemoved));
 
         calculateDuplicates();
         calculateDust();
     }
 
-    /**
-     * Returns the given entries that equal none of the others, in order. An entry can equal one of another wallet (see Entry.equals), so the hash codes
-     * of two equal entries may differ, and the others are instead grouped by the output they refer to before being compared.
-     */
+    //Returns the given entries that equal none of the others, in order, without comparing each with every other
     private static List<Entry> getEntriesNotIn(List<Entry> entries, List<Entry> others) {
-        Map<BlockTransactionHashIndex, List<Entry>> othersByOutput = new IdentityHashMap<>(others.size());
-        for(Entry other : others) {
-            othersByOutput.computeIfAbsent(((HashIndexEntry)other).getHashIndex(), key -> new ArrayList<>(1)).add(other);
-        }
-
+        Set<Entry> otherEntries = new HashSet<>(others);
         List<Entry> entriesNotIn = new ArrayList<>();
         for(Entry entry : entries) {
-            List<Entry> candidates = othersByOutput.get(((HashIndexEntry)entry).getHashIndex());
-            if(candidates == null || !candidates.contains(entry)) {
+            if(!otherEntries.contains(entry)) {
                 entriesNotIn.add(entry);
             }
         }
