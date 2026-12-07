@@ -6,7 +6,7 @@ import javafx.scene.Node;
 import javafx.scene.control.TreeItem;
 import javafx.util.Callback;
 
-import java.util.List;
+import java.util.*;
 import java.util.stream.Collectors;
 
 public class RecursiveTreeItem<T> extends TreeItem<T> {
@@ -47,28 +47,35 @@ public class RecursiveTreeItem<T> extends TreeItem<T> {
                 new RecursiveTreeItem<>(child, this.graphicsFactory, childrenFactory)));
 
         children.addListener((ListChangeListener<T>) change -> {
-            while(change.next()){
+            //Children are removed and added in bulk, as doing so one at a time is quadratic in their number
+            //Each item was created from the child it holds, so the removed children are matched by identity
+            Set<T> removed = Collections.newSetFromMap(new IdentityHashMap<>());
+            while(change.next()) {
+                if(change.wasRemoved()) {
+                    removed.addAll(change.getRemoved());
+                }
+            }
 
-                if(change.wasAdded()){
+            //Removing first leaves the children at the positions the additions are reported for, and keeps a child that is both removed and added
+            //They are removed with removeAll, which the tree table sees as one change, where removeIf is seen as one change for every removed child
+            if(!removed.isEmpty()) {
+                RecursiveTreeItem.this.getChildren().removeAll(RecursiveTreeItem.this.getChildren().stream().filter(treeItem -> removed.contains(treeItem.getValue())).collect(Collectors.toSet()));
+            }
+
+            change.reset();
+            while(change.next()) {
+                if(change.wasAdded()) {
+                    List<TreeItem<T>> addedItems = new ArrayList<>(change.getAddedSize());
+                    for(T added : change.getAddedSubList()) {
+                        addedItems.add(new RecursiveTreeItem<>(added, this.graphicsFactory, childrenFactory));
+                    }
+
                     if(change.getFrom() >= RecursiveTreeItem.this.getChildren().size()) {
-                        change.getAddedSubList().forEach(t-> RecursiveTreeItem.this.getChildren().add(new RecursiveTreeItem<>(t, this.graphicsFactory, childrenFactory)));
+                        RecursiveTreeItem.this.getChildren().addAll(addedItems);
                     } else {
-                        change.getAddedSubList().forEach(t-> RecursiveTreeItem.this.getChildren().add(change.getFrom(), new RecursiveTreeItem<>(t, this.graphicsFactory, childrenFactory)));
+                        RecursiveTreeItem.this.getChildren().addAll(change.getFrom(), addedItems);
                     }
                 }
-
-                if(change.wasRemoved()){
-                    change.getRemoved().forEach(t->{
-                        final List<TreeItem<T>> itemsToRemove = RecursiveTreeItem.this
-                                .getChildren()
-                                .stream()
-                                .filter(treeItem -> treeItem.getValue().equals(t))
-                                .collect(Collectors.toList());
-
-                        RecursiveTreeItem.this.getChildren().removeAll(itemsToRemove);
-                    });
-                }
-
             }
         });
     }

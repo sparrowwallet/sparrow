@@ -924,18 +924,15 @@ public class ElectrumServer {
                 ScriptHashTx[] txes = nodeHashHistory.get(node);
 
                 //Some servers can return the same tx as multiple ScriptHashTx entries with different heights. Take the highest height only
-                Set<BlockTransactionHash> references = Arrays.stream(txes).map(ScriptHashTx::getBlockchainTransactionHash)
-                        .collect(TreeSet::new, (set, ref) -> {
-                            Optional<BlockTransactionHash> optExisting = set.stream().filter(prev -> prev.getHash().equals(ref.getHash())).findFirst();
-                            if(optExisting.isPresent()) {
-                                if(optExisting.get().getHeight() < ref.getHeight()) {
-                                    set.remove(optExisting.get());
-                                    set.add(ref);
-                                }
-                            } else {
-                                set.add(ref);
-                            }
-                        }, TreeSet::addAll);
+                Map<Sha256Hash, BlockTransactionHash> highestReferences = new HashMap<>(txes.length);
+                for(ScriptHashTx tx : txes) {
+                    BlockTransactionHash ref = tx.getBlockchainTransactionHash();
+                    BlockTransactionHash existing = highestReferences.get(ref.getHash());
+                    if(existing == null || existing.getHeight() < ref.getHeight()) {
+                        highestReferences.put(ref.getHash(), ref);
+                    }
+                }
+                Set<BlockTransactionHash> references = new TreeSet<>(highestReferences.values());
                 Set<BlockTransactionHash> existingReferences = nodeTransactionMap.get(node);
 
                 if(existingReferences == null) {
@@ -2199,6 +2196,12 @@ public class ElectrumServer {
             if(!txids.isEmpty()) {
                 Map<String, String> result = electrumServerRpc.getTransactions(getTransport(), wallet, txids);
 
+                //Index the references by txid so that matching each returned transaction is not a scan of every reference
+                Map<Sha256Hash, List<BlockTransactionHash>> referencesByHash = new HashMap<>(references.size());
+                for(BlockTransactionHash reference : references.keySet()) {
+                    referencesByHash.computeIfAbsent(reference.getHash(), key -> new ArrayList<>(1)).add(reference);
+                }
+
                 String strErrorTx = Sha256Hash.ZERO_HASH.toString();
                 for(String txid : result.keySet()) {
                     Sha256Hash hash = Sha256Hash.wrap(txid);
@@ -2231,7 +2234,7 @@ public class ElectrumServer {
 
                     //One transaction can be referenced at more than one height, and each of those references needs it: left without it, the second
                     //would be built as unfetchable and would overwrite the first in the map below, which is keyed by transaction alone
-                    List<BlockTransactionHash> matching = references.keySet().stream().filter(reference -> reference.getHash().equals(hash)).toList();
+                    List<BlockTransactionHash> matching = referencesByHash.getOrDefault(hash, Collections.emptyList());
                     if(matching.isEmpty()) {
                         throw new IllegalStateException("Returned transaction " + hash.toString() + " that was not requested");
                     }
@@ -2351,6 +2354,12 @@ public class ElectrumServer {
             }
         }
 
+        //Index the received outputs by outpoint, keeping the first in set order where a tx is referenced at more than one height
+        Map<HashIndex, BlockTransactionHashIndex> receivedOutputs = new HashMap<>(transactionOutputs.size());
+        for(BlockTransactionHashIndex receivedTXO : transactionOutputs) {
+            receivedOutputs.putIfAbsent(new HashIndex(receivedTXO.getHash(), receivedTXO.getIndex()), receivedTXO);
+        }
+
         //Then check all provided txes that pay from this node
         for(BlockTransactionHash reference : history) {
             BlockTransaction blockTransaction = wallet.getTransactions().get(reference.getHash());
@@ -2384,12 +2393,11 @@ public class ElectrumServer {
                     BlockTransactionHashIndex spendingTXI = new BlockTransactionHashIndex(reference.getHash(), reference.getHeight(), blockTransaction.getDate(), blockTransaction.getFee(), inputIndex, spentOutput.getValue());
                     BlockTransactionHashIndex spentTXO = new BlockTransactionHashIndex(spentTxHash.getHash(), spentTxHash.getHeight(), previousTransaction.getDate(), previousTransaction.getFee(), spentOutput.getIndex(), spentOutput.getValue(), spendingTXI);
 
-                    Optional<BlockTransactionHashIndex> optionalReference = transactionOutputs.stream().filter(receivedTXO -> receivedTXO.getHash().equals(spentTXO.getHash()) && receivedTXO.getIndex() == spentTXO.getIndex()).findFirst();
-                    if(optionalReference.isEmpty()) {
+                    BlockTransactionHashIndex receivedTXO = receivedOutputs.get(new HashIndex(spentTXO.getHash(), spentTXO.getIndex()));
+                    if(receivedTXO == null) {
                         throw new IllegalStateException("Found spent transaction output " + spentTXO + " but no record of receiving it");
                     }
 
-                    BlockTransactionHashIndex receivedTXO = optionalReference.get();
                     receivedTXO.setSpentBy(spendingTXI);
                 }
             }
