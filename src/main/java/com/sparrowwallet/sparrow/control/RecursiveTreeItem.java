@@ -7,6 +7,7 @@ import javafx.scene.control.TreeItem;
 import javafx.util.Callback;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 public class RecursiveTreeItem<T> extends TreeItem<T> {
     private final Callback<T, ObservableList<T>> childrenFactory;
@@ -56,8 +57,9 @@ public class RecursiveTreeItem<T> extends TreeItem<T> {
             }
 
             //Removing first leaves the children at the positions the additions are reported for, and keeps a child that is both removed and added
+            //They are removed with removeAll, which the tree table sees as one change, where removeIf is seen as one change for every removed child
             if(!removed.isEmpty()) {
-                RecursiveTreeItem.this.getChildren().removeIf(treeItem -> removed.contains(treeItem.getValue()));
+                RecursiveTreeItem.this.getChildren().removeAll(RecursiveTreeItem.this.getChildren().stream().filter(treeItem -> removed.contains(treeItem.getValue())).collect(Collectors.toSet()));
             }
 
             change.reset();

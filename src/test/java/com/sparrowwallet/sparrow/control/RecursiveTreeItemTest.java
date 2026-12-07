@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 public class RecursiveTreeItemTest {
@@ -143,7 +144,11 @@ public class RecursiveTreeItemTest {
         for(int i = 0; i < items.size(); i += 2) {
             removed.add(items.get(i));
         }
+        //The tree table updates itself for every change to the children, so removing many of them must be a single change
+        AtomicInteger changes = new AtomicInteger();
+        rootItem.addEventHandler(TreeItem.childrenModificationEvent(), event -> changes.incrementAndGet());
         root.getChildren().removeAll(removed);
+        Assertions.assertEquals(1, changes.get());
         Assertions.assertEquals(10000, rootItem.getChildren().size());
         assertItems(rootItem, root);
     }
