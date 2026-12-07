@@ -71,6 +71,11 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
     }
 
     @Override
+    protected String getUpdatedLabel(Entry entry) {
+        return entry instanceof TransactionEntry transactionEntry && transactionEntry.blockTransaction == blockTransaction ? blockTransaction.getLabel() : entry.getLabel();
+    }
+
+    @Override
     public Long getValue() {
         long value = 0L;
         for(Entry entry : getChildren()) {

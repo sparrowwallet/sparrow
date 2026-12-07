@@ -72,6 +72,11 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
     }
 
     @Override
+    protected String getUpdatedLabel(Entry entry) {
+        return entry instanceof HashIndexEntry hashIndexEntry && hashIndexEntry.hashIndex == hashIndex ? hashIndex.getLabel() : entry.getLabel();
+    }
+
+    @Override
     public Long getValue() {
         return hashIndex.getValue();
     }

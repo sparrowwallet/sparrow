@@ -59,6 +59,11 @@ public class NodeEntry extends Entry implements Comparable<NodeEntry> {
     }
 
     @Override
+    protected String getUpdatedLabel(Entry entry) {
+        return entry instanceof NodeEntry nodeEntry && nodeEntry.node == node ? node.getLabel() : entry.getLabel();
+    }
+
+    @Override
     public Long getValue() {
         if(node.getTransactionOutputs().isEmpty()) {
             return null;
