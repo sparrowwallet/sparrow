@@ -577,6 +577,7 @@ public class AppServices {
     }
 
     //Until internal Tor is running there is no proxy for requests that must use it, and these would otherwise be made directly
+    //Requests that are only made while connected to the server need no check, as the connection is not started until internal Tor is running
     public static boolean isWaitingForTor() {
         return Config.get().requiresInternalTor() && !isTorRunning();
     }
