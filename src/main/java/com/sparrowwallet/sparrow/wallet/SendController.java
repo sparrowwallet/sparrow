@@ -677,6 +677,8 @@ public class SendController extends WalletFormController implements Initializabl
                 timeline.play();
 
                 walletTransactionService.start();
+            } else {
+                walletTransactionProperty.setValue(null);
             }
         } catch(IllegalStateException e) {
             walletTransactionProperty.setValue(null);

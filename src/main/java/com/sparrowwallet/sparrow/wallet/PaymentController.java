@@ -836,7 +836,7 @@ public class PaymentController extends WalletFormController implements Initializ
         Optional<QRScanDialog.Result> optionalResult = qrScanDialog.showAndWait();
         if(optionalResult.isPresent()) {
             QRScanDialog.Result result = optionalResult.get();
-            if(payNymProperty.get() != null && (result.uri != null || result.payload != null)) {
+            if(result.uri != null || result.payload != null) {
                 address.setText("");
             }
 
