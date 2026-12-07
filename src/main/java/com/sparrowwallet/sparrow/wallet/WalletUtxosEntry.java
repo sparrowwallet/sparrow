@@ -87,16 +87,27 @@ public class WalletUtxosEntry extends Entry {
         List<Entry> current = getWallet().getWalletUtxos().entrySet().stream().map(entry -> new UtxoEntry(entry.getValue().getWallet(), entry.getKey(), HashIndexEntry.Type.OUTPUT, entry.getValue())).collect(Collectors.toList());
         List<Entry> previous = new ArrayList<>(getChildren());
 
-        List<Entry> entriesAdded = new ArrayList<>(current);
-        entriesAdded.removeAll(previous);
+        List<Entry> entriesAdded = getEntriesNotIn(current, previous);
         getChildren().addAll(entriesAdded);
 
-        List<Entry> entriesRemoved = new ArrayList<>(previous);
-        entriesRemoved.removeAll(current);
-        getChildren().removeAll(entriesRemoved);
+        List<Entry> entriesRemoved = getEntriesNotIn(previous, current);
+        getChildren().removeAll(new HashSet<>(entriesRemoved));
 
         calculateDuplicates();
         calculateDust();
+    }
+
+    //Returns the given entries that equal none of the others, in order, without comparing each with every other
+    private static List<Entry> getEntriesNotIn(List<Entry> entries, List<Entry> others) {
+        Set<Entry> otherEntries = new HashSet<>(others);
+        List<Entry> entriesNotIn = new ArrayList<>();
+        for(Entry entry : entries) {
+            if(!otherEntries.contains(entry)) {
+                entriesNotIn.add(entry);
+            }
+        }
+
+        return entriesNotIn;
     }
 
     public long getBalance() {
