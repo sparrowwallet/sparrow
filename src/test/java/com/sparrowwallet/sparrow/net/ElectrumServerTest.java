@@ -1,5 +1,7 @@
 package com.sparrowwallet.sparrow.net;
 
+import com.github.arteam.simplejsonrpc.client.Transport;
+import com.google.common.net.HostAndPort;
 import com.sparrowwallet.drongo.ExtendedKey;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
@@ -7,7 +9,10 @@ import com.sparrowwallet.drongo.Network;
 import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
+import com.sparrowwallet.drongo.protocol.Transaction;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHash;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
@@ -29,8 +34,11 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -392,6 +400,54 @@ public class ElectrumServerTest {
             Config.get().setServerType(previousServerType);
             ElectrumServer.serverCapability = previousCapability;
             AppServices.setAnnouncedTip(null);
+        }
+    }
+
+    /**
+     * A transaction in the mempool can spend an output whatever height the output's own transaction is reported at, so it is always a candidate spender.
+     */
+    @Test
+    public void outputReferencesIncludeMempoolTransactions() throws ServerException {
+        assertTrue(outputReferences(0, -1).contains(SPENDER_TXID));
+        assertTrue(outputReferences(800000, 0).contains(SPENDER_TXID));
+        assertTrue(outputReferences(800000, -1).contains(SPENDER_TXID));
+        assertTrue(outputReferences(-1, -1).contains(SPENDER_TXID));
+        assertTrue(outputReferences(800000, 800001).contains(SPENDER_TXID));
+    }
+
+    /**
+     * A transaction confirmed before the output's own cannot spend it, and is not fetched to find that out.
+     */
+    @Test
+    public void outputReferencesLeaveOutTransactionsConfirmedEarlier() throws ServerException {
+        assertTrue(outputReferences(800000, 799999).isEmpty());
+    }
+
+    private static final Sha256Hash SPENDER_TXID = Sha256Hash.wrap("2222222222222222222222222222222222222222222222222222222222222222");
+
+    //The transactions referenced for the only output of a transaction at the given height, where the history of its script also holds another at otherHeight
+    private static Set<Sha256Hash> outputReferences(int height, int otherHeight) throws ServerException {
+        Transaction transaction = new Transaction();
+        transaction.addInput(Sha256Hash.ZERO_HASH, 0, new Script(new byte[0]));
+        transaction.addOutput(1000, new Script(new byte[] {0x51}));
+
+        ElectrumServerRpc previousElectrumServerRpc = ElectrumServer.electrumServerRpc;
+        CloseableTransport previousTransport = ElectrumServer.transport;
+        ElectrumServer.electrumServerRpc = new SimpleElectrumServerRpc() {
+            @Override
+            public Map<String, ScriptHashTx[]> getScriptHashHistory(Transport transport, Wallet wallet, Map<String, String> pathScriptHashes, boolean failOnError) {
+                ScriptHashTx[] history = new ScriptHashTx[] {new ScriptHashTx(height, transaction.getTxId().toString(), null), new ScriptHashTx(otherHeight, SPENDER_TXID.toString(), null)};
+                return pathScriptHashes.keySet().stream().collect(Collectors.toMap(path -> path, path -> history));
+            }
+        };
+        ElectrumServer.transport = new TcpTransport(HostAndPort.fromParts("localhost", 1));
+
+        try {
+            List<Set<BlockTransactionHash>> references = new ElectrumServer().getOutputTransactionReferences(transaction, 0, 1, new ArrayList<>(Collections.singletonList(null)));
+            return references.get(0).stream().map(BlockTransactionHash::getHash).collect(Collectors.toSet());
+        } finally {
+            ElectrumServer.electrumServerRpc = previousElectrumServerRpc;
+            ElectrumServer.transport = previousTransport;
         }
     }
 

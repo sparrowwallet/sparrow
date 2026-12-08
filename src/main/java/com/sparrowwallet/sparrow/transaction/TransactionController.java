@@ -511,19 +511,20 @@ public class TransactionController implements Initializable {
 
             for(int i = indexStart; i < getTransaction().getOutputs().size() && i < maxIndex; i++) {
                 TransactionOutput output = getTransaction().getOutputs().get(i);
+                long outputIndex = i;
                 List<ScriptChunk> chunks = output.getScript().getChunks();
+                WalletNode walletNode = openWalletOutputScripts.get(output.getScript());
+                //A wallet which has not yet seen this output cannot say whether it is spent, so it answers only for an output it holds and the server is asked otherwise
                 if(!chunks.isEmpty() && chunks.get(0).isOpCode() && chunks.get(0).getOpcode() == ScriptOpCodes.OP_RETURN) {
                     blockTransactionHashes.set(i, Collections.emptySet());
-                } else if(openWalletOutputScripts.get(output.getScript()) != null) {
-                    WalletNode walletNode = openWalletOutputScripts.get(output.getScript());
-                    if(walletNode != null) {
-                        Set<BlockTransactionHash> references = walletNode.getTransactionOutputs().stream().flatMap(txo -> txo.isSpent() ? Stream.of(txo.getSpentBy()) : Stream.empty()).collect(Collectors.toCollection(TreeSet::new));
-                        blockTransactionHashes.set(i, references);
-                        for(BlockTransactionHash reference : references) {
-                            BlockTransaction blkTx = walletNode.getWallet().getWalletTransaction(reference.getHash());
-                            if(blkTx != null) {
-                                transactionMap.put(reference.getHash(), blkTx);
-                            }
+                } else if(walletNode != null && walletNode.getTransactionOutputs().stream()
+                        .anyMatch(txo -> txo.getHash().equals(getTransaction().getTxId()) && txo.getIndex() == outputIndex)) {
+                    Set<BlockTransactionHash> references = walletNode.getTransactionOutputs().stream().flatMap(txo -> txo.isSpent() ? Stream.of(txo.getSpentBy()) : Stream.empty()).collect(Collectors.toCollection(TreeSet::new));
+                    blockTransactionHashes.set(i, references);
+                    for(BlockTransactionHash reference : references) {
+                        BlockTransaction blkTx = walletNode.getWallet().getWalletTransaction(reference.getHash());
+                        if(blkTx != null) {
+                            transactionMap.put(reference.getHash(), blkTx);
                         }
                     }
                 }
@@ -741,11 +742,8 @@ public class TransactionController implements Initializable {
             if(txdata.getOutputTransactions() == null) {
                 txdata.setOutputTransactions(event.getOutputTransactions());
             } else {
-                for(int i = 0; i < event.getOutputTransactions().size(); i++) {
-                    BlockTransaction outputTransaction = event.getOutputTransactions().get(i);
-                    if(outputTransaction != null) {
-                        txdata.getOutputTransactions().set(i, outputTransaction);
-                    }
+                for(int i = event.getPageStart(); i < event.getPageEnd(); i++) {
+                    txdata.getOutputTransactions().set(i, event.getOutputTransactions().get(i));
                 }
             }
             txdata.updateOutputsFetchedRange(event.getPageStart(), event.getPageEnd());

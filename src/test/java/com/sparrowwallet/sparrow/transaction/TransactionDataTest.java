@@ -24,6 +24,30 @@ public class TransactionDataTest {
     }
 
     @Test
+    public void outputsFetchedOutOfOrderCountAsFetched() {
+        Transaction transaction = getTransaction();
+        for(int i = 1; i < 200; i++) {
+            transaction.addOutput(1000, new Script(new byte[] {0x51}));
+        }
+
+        TransactionData txdata = new TransactionData("tx", transaction);
+        txdata.updateOutputsFetchedRange(0, 50);
+        txdata.updateOutputsFetchedRange(150, 151);
+
+        Assertions.assertTrue(txdata.isOutputFetched(0));
+        Assertions.assertTrue(txdata.isOutputFetched(49));
+        Assertions.assertFalse(txdata.isOutputFetched(50));
+        Assertions.assertFalse(txdata.isOutputFetched(149));
+        Assertions.assertTrue(txdata.isOutputFetched(150));
+        Assertions.assertFalse(txdata.isOutputFetched(151));
+        Assertions.assertFalse(txdata.allOutputsFetched());
+
+        txdata.updateOutputsFetchedRange(50, 150);
+        txdata.updateOutputsFetchedRange(151, 200);
+        Assertions.assertTrue(txdata.allOutputsFetched());
+    }
+
+    @Test
     public void unprovenHeightIsServerReported() {
         TransactionData txdata = new TransactionData("tx", new BlockTransaction(TXID, 100, null, null, getTransaction()));
         Assertions.assertTrue(txdata.isServerReported(Collections.emptySet()));

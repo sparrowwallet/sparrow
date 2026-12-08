@@ -157,8 +157,11 @@ public class OutputController extends TransactionFormController implements Initi
     }
 
     private void updateSpent(List<BlockTransaction> outputTransactions) {
+        spentField.setVisible(true);
+        spentByField.setVisible(false);
+
         int outputIndex = outputForm.getIndex();
-        if(outputIndex < outputForm.getMaxOutputFetched()) {
+        if(outputForm.isOutputFetched(outputIndex)) {
             spent.setText("Unspent");
         } else {
             spent.setText("Unknown");

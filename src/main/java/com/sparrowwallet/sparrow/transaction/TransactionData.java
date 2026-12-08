@@ -24,8 +24,7 @@ public class TransactionData {
 
     private int minInputFetched;
     private int maxInputFetched;
-    private int minOutputFetched;
-    private int maxOutputFetched;
+    private final BitSet outputsFetched = new BitSet();
 
     private final ObservableMap<Wallet, Storage> availableWallets = FXCollections.observableHashMap();
     private final SimpleObjectProperty<Wallet> signingWallet = new SimpleObjectProperty<>(this, "signingWallet", null);
@@ -169,21 +168,15 @@ public class TransactionData {
             throw new IllegalStateException("Paging outside transaction outputs range");
         }
 
-        if(pageStart != maxOutputFetched) {
-            //non contiguous range, ignore
-            return;
-        }
-
-        this.minOutputFetched = Math.min(minOutputFetched, pageStart);
-        this.maxOutputFetched = Math.max(maxOutputFetched, pageEnd);
+        outputsFetched.set(pageStart, pageEnd);
     }
 
-    public int getMaxOutputFetched() {
-        return maxOutputFetched;
+    public boolean isOutputFetched(int index) {
+        return index >= 0 && outputsFetched.get(index);
     }
 
     public boolean allOutputsFetched() {
-        return minOutputFetched == 0 && maxOutputFetched == transaction.getOutputs().size();
+        return outputsFetched.cardinality() == transaction.getOutputs().size();
     }
 
     public ObservableMap<Wallet, Storage> getAvailableWallets() {

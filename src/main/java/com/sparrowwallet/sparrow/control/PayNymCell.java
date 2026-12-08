@@ -129,7 +129,6 @@ public class PayNymCell extends ListCell<PayNym> {
                 walletLabelDialog.initOwner(PayNymCell.this.getScene().getWindow());
                 Optional<String> optLabel = walletLabelDialog.showAndWait();
                 if(optLabel.isPresent()) {
-                    int index = getListView().getItems().indexOf(payNym);
                     for(Wallet childWallet : payNymController.getMasterWallet().getChildWallets()) {
                         if(childWallet.isBip47()
                                 && childWallet.getKeystores().get(0).getExternalPaymentCode().equals(payNym.paymentCode())
@@ -140,7 +139,8 @@ public class PayNymCell extends ListCell<PayNym> {
                     }
 
                     payNymController.updateFollowing();
-                    getListView().getSelectionModel().select(index);
+                    getListView().getItems().stream().filter(item -> item.paymentCode().equals(payNym.paymentCode())).findFirst()
+                            .ifPresent(item -> getListView().getSelectionModel().select(item));
                 }
             });
 

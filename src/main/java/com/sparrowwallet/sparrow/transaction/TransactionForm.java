@@ -63,8 +63,8 @@ public abstract class TransactionForm {
         return txdata.getOutputTransactions();
     }
 
-    public int getMaxOutputFetched() {
-        return txdata.getMaxOutputFetched();
+    public boolean isOutputFetched(int index) {
+        return txdata.isOutputFetched(index);
     }
 
     public boolean allOutputsFetched() {

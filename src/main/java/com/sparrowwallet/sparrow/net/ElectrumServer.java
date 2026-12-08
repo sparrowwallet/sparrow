@@ -1048,7 +1048,7 @@ public class ElectrumServer {
                 final int minBlockHeight = txBlockHeight;
                 Set<BlockTransactionHash> references = Arrays.stream(txes)
                         .map(ScriptHashTx::getBlockchainTransactionHash)
-                        .filter(ref -> !ref.getHash().equals(transaction.getTxId()) && ref.getHeight() >= minBlockHeight)
+                        .filter(ref -> !ref.getHash().equals(transaction.getTxId()) && (ref.getHeight() <= 0 || ref.getHeight() >= minBlockHeight))
                         .collect(Collectors.toCollection(TreeSet::new));
 
                 blockTransactionHashes.set(Integer.parseInt(index), references);
