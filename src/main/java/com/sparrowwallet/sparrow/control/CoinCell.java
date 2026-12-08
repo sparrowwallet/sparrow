@@ -130,6 +130,16 @@ class CoinCell extends TreeTableCell<Entry, Number> implements ConfirmationsList
         private boolean isCoinbase;
         private String value;
 
+        public CoinTooltip() {
+            //Added once, as the tooltip is reused for every entry shown by its cell
+            confirmationsProperty.addListener((observable, oldValue, newValue) -> {
+                setTooltipText();
+                if(newValue.intValue() >= BlockTransactionHash.BLOCKS_TO_FULLY_CONFIRM) {
+                    confirmationsProperty.unbind();
+                }
+            });
+        }
+
         public void setValue(String value) {
             this.value = value;
             setTooltipText();
@@ -142,12 +152,6 @@ class CoinCell extends TreeTableCell<Entry, Number> implements ConfirmationsList
             int confirmations = txEntryConfirmationsProperty.get();
             if(confirmations < BlockTransactionHash.BLOCKS_TO_FULLY_CONFIRM) {
                 confirmationsProperty.bind(txEntryConfirmationsProperty);
-                confirmationsProperty.addListener((observable, oldValue, newValue) -> {
-                    setTooltipText();
-                    if(newValue.intValue() >= BlockTransactionHash.BLOCKS_TO_FULLY_CONFIRM) {
-                        confirmationsProperty.unbind();
-                    }
-                });
             } else {
                 confirmationsProperty.unbind();
                 confirmationsProperty.set(confirmations);
