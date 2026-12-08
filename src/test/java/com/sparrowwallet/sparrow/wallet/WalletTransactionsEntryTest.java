@@ -221,6 +221,76 @@ public class WalletTransactionsEntryTest {
         }
     }
 
+    /**
+     * Whether a transaction spends only the wallet's outputs, which decides whether its fee can be increased, is answered from the entry's input children
+     * rather than from all of the wallet's outputs. It must agree with the wallet's own answer for a receive, a transfer between the wallet's addresses, and a
+     * transaction that spends the wallet's output together with another.
+     */
+    @Test
+    public void entryAgreesWithTheWalletOnWhetherAllInputsAreFromTheWallet() {
+        Wallet wallet = testWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 4);
+        BlockTransaction first = receive(wallet, 0, 100000L);
+        BlockTransaction second = receive(wallet, 1, 50000L);
+
+        //Spends two of the wallet's outputs
+        BlockTransaction transfer = spend(wallet, List.of(first, second), null, 2, 140000L);
+        //Spends one of the wallet's outputs and one that is not
+        BlockTransaction third = receive(wallet, 3, 70000L);
+        BlockTransaction mixed = spend(wallet, List.of(third), FUNDING_TXID, 4, 60000L);
+
+        WalletTransactionsEntry walletTransactionsEntry = new WalletTransactionsEntry(wallet);
+        for(BlockTransaction blockTransaction : List.of(first, second, transfer, third, mixed)) {
+            TransactionEntry entry = entryFor(walletTransactionsEntry, blockTransaction);
+            assertEquals(wallet.allInputsFromWallet(blockTransaction.getHash()), entry.isAllInputsFromWallet(), "Transaction " + blockTransaction.getHash());
+        }
+
+        assertFalse(entryFor(walletTransactionsEntry, first).isAllInputsFromWallet());
+        assertTrue(entryFor(walletTransactionsEntry, transfer).isAllInputsFromWallet());
+        assertFalse(entryFor(walletTransactionsEntry, mixed).isAllInputsFromWallet());
+
+        //A spend recorded at another height than its transaction, as while the wallet is between two history updates, is not counted by either
+        BlockTransactionHashIndex spentOutput = receiveNode(wallet, 1).getTransactionOutputs().iterator().next();
+        BlockTransactionHashIndex spentBy = spentOutput.getSpentBy();
+        spentOutput.setSpentBy(new BlockTransactionHashIndex(spentBy.getHash(), 0, spentBy.getDate(), spentBy.getFee(), spentBy.getIndex(), spentBy.getValue()));
+        TransactionEntry staleEntry = entryFor(new WalletTransactionsEntry(wallet), transfer);
+        assertFalse(wallet.allInputsFromWallet(transfer.getHash()));
+        assertFalse(staleEntry.isAllInputsFromWallet());
+    }
+
+    /**
+     * Spends the first output of each funding transaction, and of a foreign transaction if one is given, to the receive address at the index.
+     */
+    private static BlockTransaction spend(Wallet wallet, List<BlockTransaction> fundings, Sha256Hash foreignTxid, int index, long value) {
+        WalletNode node = receiveNode(wallet, index);
+        Transaction transaction = new Transaction();
+        for(BlockTransaction funding : fundings) {
+            transaction.addInput(funding.getHash(), 0, new Script(new byte[0]));
+        }
+        if(foreignTxid != null) {
+            transaction.addInput(foreignTxid, 7, new Script(new byte[0]));
+        }
+        transaction.addOutput(value, node.getAddress());
+
+        Date date = new Date(1700000000000L);
+        BlockTransaction blockTransaction = new BlockTransaction(transaction.getTxId(), HEIGHT, date, null, transaction);
+        wallet.updateTransactions(Map.of(transaction.getTxId(), blockTransaction));
+        node.getTransactionOutputs().add(new BlockTransactionHashIndex(transaction.getTxId(), HEIGHT, date, null, 0, value));
+
+        for(int i = 0; i < fundings.size(); i++) {
+            BlockTransaction funding = fundings.get(i);
+            for(WalletNode fundingNode : wallet.getNode(KeyPurpose.RECEIVE).getChildren()) {
+                for(BlockTransactionHashIndex output : fundingNode.getTransactionOutputs()) {
+                    if(output.getHash().equals(funding.getHash()) && output.getIndex() == 0) {
+                        output.setSpentBy(new BlockTransactionHashIndex(transaction.getTxId(), HEIGHT, date, null, i, output.getValue()));
+                    }
+                }
+            }
+        }
+
+        return blockTransaction;
+    }
+
     private static BlockTransaction transfer(Wallet wallet, BlockTransaction funding, int index, long value) {
         WalletNode node = receiveNode(wallet, index);
         Transaction transaction = new Transaction();
