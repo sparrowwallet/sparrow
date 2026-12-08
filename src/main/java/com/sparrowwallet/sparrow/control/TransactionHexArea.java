@@ -57,7 +57,8 @@ public class TransactionHexArea extends ReadOnlyCodeArea {
     public void applyHighlighting(Transaction transaction, int selectedInputIndex, int selectedOutputIndex) {
         List<TransactionSegment> segments = getTransactionSegments(transaction, selectedInputIndex, selectedOutputIndex);
         List<TransactionSegment> changedSegments = new ArrayList<>(segments);
-        changedSegments.removeAll(previousSegmentList);
+        //Looked up in a set, as a transaction with many inputs has thousands of segments
+        changedSegments.removeAll(new HashSet<>(previousSegmentList));
         applyHighlighting(0, changedSegments);
         previousSegmentList = segments;
     }
