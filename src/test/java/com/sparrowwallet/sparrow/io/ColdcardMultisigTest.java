@@ -79,7 +79,11 @@ public class ColdcardMultisigTest extends IoTest {
     }
 
     private Wallet importEdited(String find, String replace) throws Exception {
-        String original = new String(ByteStreams.toByteArray(getInputStream("cc-multisig-export-1.txt")), StandardCharsets.UTF_8);
+        return importEdited("cc-multisig-export-1.txt", find, replace);
+    }
+
+    private Wallet importEdited(String resource, String find, String replace) throws Exception {
+        String original = new String(ByteStreams.toByteArray(getInputStream(resource)), StandardCharsets.UTF_8);
         Assertions.assertTrue(original.contains(find));
         return new ColdcardMultisig().importWallet(new ByteArrayInputStream(original.replace(find, replace).getBytes(StandardCharsets.UTF_8)), null);
     }
@@ -115,6 +119,18 @@ public class ColdcardMultisigTest extends IoTest {
         Assertions.assertEquals(2, wallet.getDefaultPolicy().getNumSignaturesRequired());
         Assertions.assertEquals("sh(wsh(sortedmulti(2,coldcard1,coldcard2,coldcard3,coldcard4)))", wallet.getDefaultPolicy().getMiniscript().getScript().toLowerCase(Locale.ROOT));
         Assertions.assertTrue(wallet.isValid());
+    }
+
+    @Test
+    public void importWallet2FormatVariants() throws Exception {
+        Network.set(Network.TESTNET);
+        for(String format : new String[] {"P2SH-P2WSH", "p2sh-p2wsh", "p2wsh-p2sh"}) {
+            Wallet wallet = importEdited("cc-multisig-export-2.txt", "Format: P2WSH-P2SH", "Format: " + format);
+            Assertions.assertEquals(ScriptType.P2SH_P2WSH, wallet.getScriptType());
+            Assertions.assertTrue(wallet.isValid());
+        }
+
+        Assertions.assertThrows(ImportException.class, () -> importEdited("cc-multisig-export-2.txt", "Format: P2WSH-P2SH", "Format: P2SH-P2WPKH"));
     }
 
     @Test

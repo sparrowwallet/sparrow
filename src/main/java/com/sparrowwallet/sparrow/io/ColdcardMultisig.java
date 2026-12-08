@@ -177,7 +177,7 @@ public class ColdcardMultisig implements WalletImport, KeystoreFileImport, Walle
                             throw new IllegalStateException("This file specifies more than one script format");
                         }
                         formatFound = true;
-                        scriptType = ScriptType.valueOf(value.toUpperCase(Locale.ROOT).replace("P2WSH-P2SH", "P2SH_P2WSH"));
+                        scriptType = ScriptType.valueOf(value.toUpperCase(Locale.ROOT).replace("P2WSH-P2SH", "P2SH_P2WSH").replace("P2SH-P2WSH", "P2SH_P2WSH"));
                         break;
                     default:
                         if(key.length() == 8 && Utils.isHex(key)) {
