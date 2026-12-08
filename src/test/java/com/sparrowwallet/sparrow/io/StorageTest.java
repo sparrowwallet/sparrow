@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.stream.Stream;
 
 public class StorageTest extends IoTest {
@@ -227,7 +228,38 @@ public class StorageTest extends IoTest {
         oldStorage.renameBackups(backupDir, new Storage(PersistenceType.DB, new File(tempDir.toFile(), "New.mv.db")));
 
         Assertions.assertEquals("new", Files.readString(backupDir.toPath().resolve("New-20250101120000.mv.db")));
-        assertBackups(backupDir, PersistenceType.DB, "Old.mv.db", "Old-20250101120000.mv.db");
+        Assertions.assertEquals("old", Files.readString(backupDir.toPath().resolve("New-20250101120001.mv.db")));
+        assertBackups(backupDir, PersistenceType.DB, "Old.mv.db");
+        assertBackups(backupDir, PersistenceType.DB, "New.mv.db", "New-20250101120001.mv.db", "New-20250101120000.mv.db");
+    }
+
+    @Test
+    public void renameBackupsReturnsBackupsItCouldNotRename() throws IOException {
+        File backupDir = createBackupDir("Old-20250101120000.mv.db", "Old-20240101120000.mv.db");
+        File missingDir = new File(backupDir, "missing");
+
+        Storage oldStorage = new Storage(PersistenceType.DB, new File(tempDir.toFile(), "Old.mv.db"));
+        Storage newStorage = new Storage(PersistenceType.DB, new File(tempDir.toFile(), "New.mv.db"));
+        List<String> unrenamed = oldStorage.renameBackups(backupDir, missingDir, newStorage).stream().map(File::getName).toList();
+        Assertions.assertEquals(List.of("Old-20250101120000.mv.db", "Old-20240101120000.mv.db"), unrenamed);
+        assertBackups(backupDir, PersistenceType.DB, "Old.mv.db", "Old-20250101120000.mv.db", "Old-20240101120000.mv.db");
+
+        Assertions.assertTrue(oldStorage.renameBackups(backupDir, newStorage).isEmpty());
+        assertBackups(backupDir, PersistenceType.DB, "Old.mv.db");
+        assertBackups(backupDir, PersistenceType.DB, "New.mv.db", "New-20250101120000.mv.db", "New-20240101120000.mv.db");
+    }
+
+    @Test
+    public void renameBackupsTakesTheNextDateNotInUse() throws IOException {
+        File backupDir = createBackupDir("Old-20241231235959.mv.db", "New-20241231235959.mv.db", "New-20250101000000.mv.db",
+                "Old-20250101000000.json", "New-20250101000000.json");
+
+        Storage oldStorage = new Storage(PersistenceType.DB, new File(tempDir.toFile(), "Old.mv.db"));
+        Assertions.assertTrue(oldStorage.renameBackups(backupDir, new Storage(PersistenceType.DB, new File(tempDir.toFile(), "New.mv.db"))).isEmpty());
+
+        assertBackups(backupDir, PersistenceType.DB, "Old.mv.db");
+        assertBackups(backupDir, PersistenceType.DB, "New.mv.db", "New-20250101000001.mv.db", "New-20250101000001.json",
+                "New-20250101000000.mv.db", "New-20250101000000.json", "New-20241231235959.mv.db");
     }
 
     @Test

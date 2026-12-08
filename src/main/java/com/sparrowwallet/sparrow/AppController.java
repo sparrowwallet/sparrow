@@ -1831,7 +1831,13 @@ public class AppController implements Initializable {
             File oldWalletFile = renamedWallets.remove(storage.getWalletFile());
             if(oldWalletFile != null) {
                 Storage oldStorage = new Storage(oldWalletFile);
-                oldStorage.renameBackups(storage);
+                List<File> unrenamedBackups = oldStorage.renameBackups(storage);
+                if(!unrenamedBackups.isEmpty()) {
+                    //These backups are not deleted along with the backups of the renamed wallet, as on adding a password, so the user is told where they are
+                    String backupNames = unrenamedBackups.stream().map(File::getName).collect(Collectors.joining(", "));
+                    Platform.runLater(() -> showErrorDialog("Error renaming wallet backups", "Could not rename " + backupNames + " in " + unrenamedBackups.getFirst().getParent() +
+                            ". These backups will not be deleted when the backups of this wallet are deleted. Please rename or delete them manually."));
+                }
                 deleteStorage(oldStorage, false);
             }
         } else {

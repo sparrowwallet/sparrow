@@ -25,6 +25,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -307,29 +308,49 @@ public class Storage {
         return previousBackupDir.isDirectory() ? List.of(previousBackupDir) : Collections.emptyList();
     }
 
-    public void renameBackups(Storage renamedStorage) {
+    /**
+     * Renames the backups of this wallet to those of the renamed wallet, returning any that could not be renamed. Those are left under the name of this
+     * wallet, where they are not found as backups of the renamed wallet.
+     */
+    public List<File> renameBackups(Storage renamedStorage) {
         //A renamed wallet is written to the wallets folder, so backups from a previous wallets folder are moved to where it will look for them
         File targetDir = renamedStorage.isInWalletsDir() ? getWalletsBackupDir() : null;
+        List<File> unrenamed = new ArrayList<>();
         for(File backupDir : getBackupDirs()) {
-            renameBackups(backupDir, targetDir == null ? backupDir : targetDir, renamedStorage);
+            unrenamed.addAll(renameBackups(backupDir, targetDir == null ? backupDir : targetDir, renamedStorage));
         }
+
+        return unrenamed;
     }
 
-    void renameBackups(File backupDir, Storage renamedStorage) {
-        renameBackups(backupDir, backupDir, renamedStorage);
+    List<File> renameBackups(File backupDir, Storage renamedStorage) {
+        return renameBackups(backupDir, backupDir, renamedStorage);
     }
 
-    void renameBackups(File sourceDir, File targetDir, Storage renamedStorage) {
+    List<File> renameBackups(File sourceDir, File targetDir, Storage renamedStorage) {
         String walletName = persistence.getWalletName(walletFile, null);
         String renamedWalletName = renamedStorage.persistence.getWalletName(renamedStorage.walletFile, null);
+        List<File> unrenamed = new ArrayList<>();
         for(File backup : getBackups(sourceDir, null)) {
-            File renamedBackup = new File(targetDir, renamedWalletName + backup.getName().substring(walletName.length()));
+            String dateSuffix = backup.getName().substring(walletName.length(), walletName.length() + 15);
+            String extension = backup.getName().substring(walletName.length() + 15);
+            File renamedBackup = new File(targetDir, renamedWalletName + dateSuffix + extension);
             try {
+                //A backup already under the renamed wallet's name with the same date is kept, so this backup takes the next date not in use to stay a backup of the renamed wallet
+                LocalDateTime date = null;
+                while(renamedBackup.exists()) {
+                    date = (date == null ? LocalDateTime.parse(dateSuffix.substring(1), BACKUP_DATE_FORMAT) : date).plusSeconds(1);
+                    renamedBackup = new File(targetDir, renamedWalletName + "-" + BACKUP_DATE_FORMAT.format(date) + extension);
+                }
+
                 Files.move(backup.toPath(), renamedBackup.toPath());
-            } catch(IOException e) {
+            } catch(IOException | DateTimeException e) {
                 log.error("Error renaming wallet backup " + backup.getName() + " to " + renamedBackup.getName(), e);
+                unrenamed.add(backup);
             }
         }
+
+        return unrenamed;
     }
 
     File[] getBackups(File backupDir, String prefix) {
