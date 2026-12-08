@@ -134,21 +134,26 @@ public class Descriptor implements WalletImport, WalletExport {
     }
 
     private static List<String> getParagraphs(InputStream inputStream) {
-        List<String> paragraphs = new ArrayList<>();
+        List<StringBuilder> paragraphs = new ArrayList<>();
+        long unclosed = 0;
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
         for(String line : reader.lines().map(String::trim).toArray(String[]::new)) {
             if(!line.isEmpty() && !line.startsWith("#")) {
-                String last = paragraphs.isEmpty() ? null : paragraphs.getLast();
-                if(last != null && last.chars().filter(c -> c == '(').count() > last.chars().filter(c -> c == ')').count()) {
-                    paragraphs.set(paragraphs.size() - 1, last + line);
+                String text = line;
+                if(unclosed > 0) {
+                    paragraphs.getLast().append(text);
                 } else {
-                    paragraphs.add(line.replaceFirst("^.+:", "").trim());
+                    text = line.replaceFirst("^.+:", "").trim();
+                    paragraphs.add(new StringBuilder(text));
+                    unclosed = 0;
                 }
+
+                unclosed += text.chars().filter(c -> c == '(').count() - text.chars().filter(c -> c == ')').count();
             }
         }
 
-        return paragraphs;
+        return paragraphs.stream().map(StringBuilder::toString).toList();
     }
 
     private static Wallet ensureKeyDerivations(Wallet wallet) {
