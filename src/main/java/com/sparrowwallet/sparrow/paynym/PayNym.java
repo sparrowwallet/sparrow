@@ -29,10 +29,16 @@ public class PayNym {
     private Address notificationAddress;
 
     public PayNym(PaymentCode paymentCode, String nymId, String nymName, boolean segwit, List<PayNym> following, List<PayNym> followers) {
+        this(paymentCode, nymId, nymName, segwit, following, followers, false);
+    }
+
+    private PayNym(PaymentCode paymentCode, String nymId, String nymName, boolean segwit, List<PayNym> following, List<PayNym> followers, boolean storedName) {
         this.paymentCode = paymentCode;
         this.nymId = nymId;
         String strippedName = nymName == null ? null : nymName.replaceAll("[\\p{Cc}\\p{Cf}]", "").trim();
-        this.nymName = strippedName != null && strippedName.isEmpty() ? paymentCode.toAbbreviatedString() : strippedName;
+        //The name of a PayNym is made up of +, ASCII letters and digits only. A contact stored in the wallet has the name the user has given it, which can be any text
+        boolean named = strippedName == null || (storedName ? !strippedName.isEmpty() : strippedName.matches("[+A-Za-z0-9]+"));
+        this.nymName = named ? strippedName : paymentCode.toAbbreviatedString();
         this.segwit = segwit;
         this.following = following;
         this.followers = followers;
@@ -106,7 +112,7 @@ public class PayNym {
         }
 
         boolean segwit = bip47Wallet.getScriptType() != ScriptType.P2PKH;
-        return new PayNym(externalPaymentCode, null, nymName, segwit, Collections.emptyList(), Collections.emptyList());
+        return new PayNym(externalPaymentCode, null, nymName, segwit, Collections.emptyList(), Collections.emptyList(), true);
     }
 
     public static String getChildWalletNymName(Wallet masterWallet, PaymentCode externalPaymentCode, PayNym payNym) {

@@ -4684,8 +4684,9 @@ public class ElectrumServer {
                                     if(getExistingChildWallet(paymentCode) == null) {
                                         PayNym payNym = Config.get().isUsePayNym() ? getPayNym(paymentCode) : null;
                                         List<ScriptType> scriptTypes = payNym == null || wallet.getScriptType() != ScriptType.P2PKH ? PayNym.getSegwitScriptTypes() : payNym.getScriptTypes();
+                                        String nymName = PayNym.getChildWalletNymName(wallet, paymentCode, payNym);
                                         for(ScriptType childScriptType : scriptTypes) {
-                                            String label = (payNym == null ? paymentCode.toAbbreviatedString() : payNym.nymName()) + " " + childScriptType.getName();
+                                            String label = nymName + " " + childScriptType.getName();
                                             Wallet addedWallet = wallet.addChildWallet(paymentCode, childScriptType, output, blkTx, label);
                                             //Check this is a valid payment code, will throw IllegalArgumentException if not
                                             try {

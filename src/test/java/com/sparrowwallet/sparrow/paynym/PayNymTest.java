@@ -6,6 +6,7 @@ import com.sparrowwallet.drongo.wallet.Wallet;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -72,5 +73,38 @@ public class PayNymTest {
     public void nameOfOnlyControlCharactersUsesPaymentCode() {
         PayNym payNym = PayNym.fromString(PAYMENT_CODE, "id", "\u0007\u0008", true, Collections.emptyList(), Collections.emptyList()).orElseThrow();
         assertEquals(payNym.paymentCode().toAbbreviatedString(), payNym.nymName());
+    }
+
+    @Test
+    public void nameWithOtherCharactersUsesPaymentCode() {
+        for(String name : List.of("+alice01\u034f", "+\u0430lice01", "+alice\u316401", "+alice\ufe0f01", "+alice 01", "+alice.01", "alice@example.com")) {
+            PayNym payNym = PayNym.fromString(PAYMENT_CODE, "id", name, true, Collections.emptyList(), Collections.emptyList()).orElseThrow();
+            assertEquals(payNym.paymentCode().toAbbreviatedString(), payNym.nymName(), name);
+        }
+
+        for(String name : List.of("+alice01", "+Alice9F", "alice", "+")) {
+            PayNym payNym = PayNym.fromString(PAYMENT_CODE, "id", name, true, Collections.emptyList(), Collections.emptyList()).orElseThrow();
+            assertEquals(name, payNym.nymName());
+        }
+    }
+
+    @Test
+    public void childWalletNameWithOtherCharactersUsesPaymentCode() throws Exception {
+        Wallet masterWallet = PayNymServiceTest.getWallet();
+        PaymentCode bob = new PaymentCode(OTHER_PAYMENT_CODE);
+        masterWallet.addChildWallet(new PaymentCode(PAYMENT_CODE), ScriptType.P2WPKH, "+alice " + ScriptType.P2WPKH.getName());
+
+        PayNym named = PayNym.fromString(OTHER_PAYMENT_CODE, "id", "+alice\u034f", true, Collections.emptyList(), Collections.emptyList()).orElseThrow();
+        assertEquals(bob.toAbbreviatedString(), PayNym.getChildWalletNymName(masterWallet, bob, named));
+    }
+
+    @Test
+    public void storedContactKeepsTheNameItWasGiven() throws Exception {
+        Wallet masterWallet = PayNymServiceTest.getWallet();
+        Wallet renamed = masterWallet.addChildWallet(new PaymentCode(PAYMENT_CODE), ScriptType.P2WPKH, "\u0410\u043b\u0438\u0441\u0430 (work) " + ScriptType.P2WPKH.getName());
+        assertEquals("\u0410\u043b\u0438\u0441\u0430 (work)", PayNym.fromWallet(renamed).nymName());
+
+        Wallet unnamed = masterWallet.addChildWallet(new PaymentCode(OTHER_PAYMENT_CODE), ScriptType.P2WPKH, null);
+        assertEquals(new PaymentCode(OTHER_PAYMENT_CODE).toAbbreviatedString(), PayNym.fromWallet(unnamed).nymName());
     }
 }
