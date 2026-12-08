@@ -215,18 +215,36 @@ public class TransactionData {
             throw new IllegalStateException("Signing wallet cannot be null");
         }
 
-        Set<WalletNode> signingWalletNodes = new LinkedHashSet<>();
-        for(TransactionInput txInput : transaction.getInputs()) {
-            Optional<WalletNode> optNode = getSigningWallet().getWalletTxos().entrySet().stream().filter(entry -> entry.getKey().getHash().equals(txInput.getOutpoint().getHash()) && entry.getKey().getIndex() == txInput.getOutpoint().getIndex()).map(Map.Entry::getValue).findFirst();
-            optNode.ifPresent(signingWalletNodes::add);
+        //The wallet txos and output scripts are retrieved once, as each retrieval visits every output or address of the wallet
+        Map<HashIndex, WalletNode> walletTxoNodes = new HashMap<>();
+        for(Map.Entry<BlockTransactionHashIndex, WalletNode> entry : getSigningWallet().getWalletTxos().entrySet()) {
+            walletTxoNodes.putIfAbsent(new HashIndex(entry.getKey().getHash(), entry.getKey().getIndex()), entry.getValue());
         }
 
+        Set<WalletNode> signingWalletNodes = new LinkedHashSet<>();
+        for(TransactionInput txInput : transaction.getInputs()) {
+            WalletNode walletNode = walletTxoNodes.get(new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex()));
+            if(walletNode != null) {
+                signingWalletNodes.add(walletNode);
+            }
+        }
+
+        Map<Script, WalletNode> changeOutputScripts = null;
+        Map<Script, WalletNode> receiveOutputScripts = null;
         for(TransactionOutput txOutput : transaction.getOutputs()) {
-            WalletNode changeNode = getSigningWallet().getWalletOutputScripts(KeyPurpose.CHANGE).get(txOutput.getScript());
+            if(changeOutputScripts == null) {
+                changeOutputScripts = getSigningWallet().getWalletOutputScripts(KeyPurpose.CHANGE);
+            }
+
+            WalletNode changeNode = changeOutputScripts.get(txOutput.getScript());
             if(changeNode != null) {
                 signingWalletNodes.add(changeNode);
             } else {
-                WalletNode receiveNode = getSigningWallet().getWalletOutputScripts(KeyPurpose.RECEIVE).get(txOutput.getScript());
+                if(receiveOutputScripts == null) {
+                    receiveOutputScripts = getSigningWallet().getWalletOutputScripts(KeyPurpose.RECEIVE);
+                }
+
+                WalletNode receiveNode = receiveOutputScripts.get(txOutput.getScript());
                 if(receiveNode != null) {
                     signingWalletNodes.add(receiveNode);
                 }
