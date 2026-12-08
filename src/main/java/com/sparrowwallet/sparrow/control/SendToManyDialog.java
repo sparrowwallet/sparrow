@@ -43,6 +43,7 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -253,48 +254,27 @@ public class SendToManyDialog extends Dialog<List<Payment>> {
                     File file = fileChooser.showOpenDialog(this.getScene().getWindow());
                     if(file != null) {
                         try {
-                            List<SendToPayment> csvPayments = new ArrayList<>();
+                            CsvPayments csvPayments;
                             try(Reader reader = new FileReader(file, StandardCharsets.UTF_8)) {
-                                CsvReader csvReader = new CsvReader(reader);
-                                while(csvReader.readRecord()) {
-                                    if(csvReader.getColumnCount() < 2) {
-                                        continue;
-                                    }
-
-                                    try {
-                                        //Read as a pasted amount is, so digits beyond the places of the unit are cut - a row without an amount is probably a header line
-                                        Double value = amountCellType.convertValue(csvReader.get(1));
-                                        if(value != null) {
-                                            long amount = bitcoinUnit.getSatsValue(value);
-                                            String label = csvReader.get(2);
-                                            Optional<String> optDnsPaymentHrn = DnsPayment.getHrn(csvReader.get(0));
-                                            if(optDnsPaymentHrn.isPresent()) {
-                                                Payment payment = new Payment(null, label, amount, false);
-                                                csvPayments.add(new SendToPayment(payment, new SendToAddress(optDnsPaymentHrn.get())));
-                                            } else {
-                                                try {
-                                                    SilentPaymentAddress silentPaymentAddress = SilentPaymentAddress.from(csvReader.get(0));
-                                                    Payment payment = new SilentPayment(silentPaymentAddress, label, amount, false);
-                                                    csvPayments.add(new SendToPayment(payment, SendToAddress.fromPayment(payment)));
-                                                } catch(Exception e) {
-                                                    Address address = Address.fromString(csvReader.get(0));
-                                                    Payment payment = new Payment(address, label, amount, false);
-                                                    csvPayments.add(new SendToPayment(payment, SendToAddress.fromPayment(payment)));
-                                                }
-                                            }
-                                        }
-                                    } catch(InvalidAddressException e) {
-                                        AppServices.showErrorDialog("Invalid Address", e.getMessage());
-                                    }
-                                }
-
-                                if(csvPayments.isEmpty()) {
-                                    AppServices.showErrorDialog("No recipients found", "No valid recipients were found. Use a CSV file with three columns, and ensure amounts are in " + bitcoinUnit.getLabel() + ".");
-                                    return;
-                                }
-
-                                spreadsheetView.setGrid(createGrid(csvPayments));
+                                csvPayments = CsvPayments.read(reader, unitFormat, bitcoinUnit);
                             }
+
+                            csvPayments.invalidAddresses().forEach(message -> AppServices.showErrorDialog("Invalid Address", message));
+
+                            List<String> unreadAmounts = csvPayments.unreadAmounts();
+                            if(!unreadAmounts.isEmpty()) {
+                                String rows = unreadAmounts.stream().limit(10).collect(Collectors.joining(", "));
+                                String more = unreadAmounts.size() > 10 ? " and " + (unreadAmounts.size() - 10) + " more" : "";
+                                AppServices.showErrorDialog("Invalid Amount", "These rows were not loaded as their amounts could not be read: " + rows + more + ". " +
+                                        "Ensure amounts are in " + bitcoinUnit.getLabel() + " and written in the " + unitFormat.formatDecimalValue(1234.56, 2) + " unit format.");
+                            }
+
+                            if(csvPayments.payments().isEmpty()) {
+                                AppServices.showErrorDialog("No recipients found", "No valid recipients were found. Use a CSV file with three columns, and ensure amounts are in " + bitcoinUnit.getLabel() + ".");
+                                return;
+                            }
+
+                            spreadsheetView.setGrid(createGrid(csvPayments.payments()));
                         } catch(IOException e) {
                             AppServices.showErrorDialog("Cannot load CSV", e.getMessage());
                         }
@@ -462,16 +442,19 @@ public class SendToManyDialog extends Dialog<List<Payment>> {
         }
     }
 
-    private static class UnitFormatDoubleConverter extends StringConverterWithFormat<Double> {
+    static class UnitFormatDoubleConverter extends StringConverterWithFormat<Double> {
         //2,100,000,000,000,000 sats is every bitcoin there will be
         private static final int MAX_SATS_DIGITS = 16;
 
         private final UnitFormat unitFormat;
         private final BitcoinUnit bitcoinUnit;
+        private final Pattern groupedAmount;
 
         UnitFormatDoubleConverter(UnitFormat unitFormat, BitcoinUnit bitcoinUnit) {
             this.unitFormat = unitFormat;
             this.bitcoinUnit = bitcoinUnit;
+            String grouping = Pattern.quote(unitFormat.getGroupingSeparator());
+            this.groupedAmount = Pattern.compile("[+-]?[1-9]\\d{0,2}(" + grouping + "\\d{3})+(?!\\d)[^eE" + grouping + "]*");
         }
 
         @Override
@@ -479,7 +462,13 @@ public class SendToManyDialog extends Dialog<List<Payment>> {
             if(str == null || str.isEmpty()) {
                 return null;
             }
-            String normalised = unitFormat.normaliseGroupingSeparators(str).trim().replaceAll(Pattern.quote(unitFormat.getGroupingSeparator()), "").replaceAll(Pattern.quote(unitFormat.getDecimalSeparator()), ".");
+            String text = unitFormat.normaliseGroupingSeparators(str).trim();
+            //The unit format groups whole digits in threes after a leading group that is not zero, and an amount written with an exponent is not grouped. A grouping
+            //separator anywhere else is probably the decimal separator of an amount written in another format, and removing it would read a multiple of that amount
+            if(text.contains(unitFormat.getGroupingSeparator()) && !groupedAmount.matcher(text).matches()) {
+                return null;
+            }
+            String normalised = text.replaceAll(Pattern.quote(unitFormat.getGroupingSeparator()), "").replaceAll(Pattern.quote(unitFormat.getDecimalSeparator()), ".");
             try {
                 //Read as an exact decimal, which takes the exponent a script writes a small amount with, but not the hexadecimal, NaN or Infinity a double parses
                 BigDecimal sats = new BigDecimal(normalised).scaleByPowerOfTen(bitcoinUnit == BitcoinUnit.BTC ? 8 : 0);
@@ -719,5 +708,66 @@ public class SendToManyDialog extends Dialog<List<Payment>> {
         }
     }
 
-    private record SendToPayment(Payment payment, SendToAddress sendToAddress) {}
+    record SendToPayment(Payment payment, SendToAddress sendToAddress) {}
+
+    record CsvPayments(List<SendToPayment> payments, List<String> invalidAddresses, List<String> unreadAmounts) {
+        static CsvPayments read(Reader reader, UnitFormat unitFormat, BitcoinUnit bitcoinUnit) throws IOException {
+            CsvPayments csvPayments = new CsvPayments(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+            UnitFormatDoubleConverter amountConverter = new UnitFormatDoubleConverter(unitFormat, bitcoinUnit);
+            //A spreadsheet saves a UTF-8 CSV with a byte order mark, which is not part of the first recipient
+            BufferedReader bufferedReader = new BufferedReader(reader);
+            bufferedReader.mark(1);
+            if(bufferedReader.read() != '\uFEFF') {
+                bufferedReader.reset();
+            }
+
+            CsvReader csvReader = new CsvReader(bufferedReader);
+            //Blank lines are counted, so a row is reported by its place in the file
+            csvReader.setSkipEmptyRecords(false);
+            boolean firstRow = true;
+            while(csvReader.readRecord()) {
+                if(Arrays.stream(csvReader.getValues()).allMatch(String::isBlank)) {
+                    continue;
+                }
+
+                //Read as a pasted amount is, so digits beyond the places of the unit are cut
+                Double value = amountConverter.fromString(csvReader.get(1));
+                long amount = value == null ? -1 : bitcoinUnit.getSatsValue(value);
+                String label = csvReader.get(2);
+                SendToPayment sendToPayment = null;
+                String invalidAddress = null;
+                Optional<String> optDnsPaymentHrn = DnsPayment.getHrn(csvReader.get(0));
+                if(optDnsPaymentHrn.isPresent()) {
+                    Payment payment = new Payment(null, label, amount, false);
+                    sendToPayment = new SendToPayment(payment, new SendToAddress(optDnsPaymentHrn.get()));
+                } else {
+                    try {
+                        Payment payment;
+                        try {
+                            payment = new SilentPayment(SilentPaymentAddress.from(csvReader.get(0)), label, amount, false);
+                        } catch(Exception e) {
+                            payment = new Payment(Address.fromString(csvReader.get(0)), label, amount, false);
+                        }
+                        sendToPayment = new SendToPayment(payment, SendToAddress.fromPayment(payment));
+                    } catch(InvalidAddressException e) {
+                        invalidAddress = e.getMessage();
+                    }
+                }
+
+                if(sendToPayment != null && value != null) {
+                    csvPayments.payments().add(sendToPayment);
+                } else if(value != null) {
+                    csvPayments.invalidAddresses().add(invalidAddress);
+                } else if(sendToPayment != null || !firstRow) {
+                    //A first row with neither a recipient nor an amount is a header line. Any other row is a payment, and one left out of the batch needs to be known of
+                    String unreadAmount = csvReader.get(1).trim();
+                    csvPayments.unreadAmounts().add("row " + (csvReader.getCurrentRecord() + 1) + (unreadAmount.isEmpty() ? "" : " (" + unreadAmount + ")"));
+                }
+
+                firstRow = false;
+            }
+
+            return csvPayments;
+        }
+    }
 }
