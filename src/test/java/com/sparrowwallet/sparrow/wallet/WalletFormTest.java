@@ -18,6 +18,7 @@ import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.NewBlockEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryFailedEvent;
 import com.sparrowwallet.sparrow.net.ServerException;
 import org.junit.jupiter.api.AfterEach;
@@ -32,6 +33,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -250,6 +252,68 @@ public class WalletFormTest {
         receiveNode(wallet, 10).getTransactionOutputs().add(new BlockTransactionHashIndex(TXID, HEIGHT, new Date(1600000000000L), 0L, 0, 10000));
         walletForm.ensureSufficientGapLimit(walletForm.getFreshNodeEntry(KeyPurpose.RECEIVE, entryAt(walletForm, 28)));
         assertEquals(gapLimit + 6, wallet.getGapLimit());
+    }
+
+    /**
+     * A new block moves the stored block height to the tip and reports it, without the wallet's history being compared against a copy of itself.
+     */
+    @Test
+    public void newBlockAdvancesTheStoredBlockHeight() {
+        Wallet wallet = testWallet();
+        wallet.setStoredBlockHeight(HEIGHT - 1);
+        //newBlock does nothing for an invalid wallet, which would pass the assertions that nothing is reported
+        assertTrue(wallet.isValid());
+        WalletForm walletForm = new WalletForm(null, wallet);
+
+        assertTrue(reportsChanges(() -> walletForm.newBlock(new NewBlockEvent(HEIGHT, null))));
+        assertEquals(HEIGHT, wallet.getStoredBlockHeight());
+    }
+
+    /**
+     * A block at the height already stored, as when the same tip is announced again, changes nothing and reports nothing.
+     */
+    @Test
+    public void newBlockAtTheStoredHeightReportsNothing() {
+        Wallet wallet = testWallet();
+        wallet.setStoredBlockHeight(HEIGHT);
+        //newBlock does nothing for an invalid wallet, which would pass the assertions that nothing is reported
+        assertTrue(wallet.isValid());
+        WalletForm walletForm = new WalletForm(null, wallet);
+
+        assertFalse(reportsChanges(() -> walletForm.newBlock(new NewBlockEvent(HEIGHT, null))));
+        assertEquals(HEIGHT, wallet.getStoredBlockHeight());
+    }
+
+    /**
+     * The birth height follows the earliest confirmed transaction of the wallet on a new block, as on a history update.
+     */
+    @Test
+    public void newBlockMovesTheBirthHeightToTheEarliestTransaction() {
+        Wallet wallet = testWallet();
+        wallet.setStoredBlockHeight(HEIGHT);
+        wallet.updateTransactions(Map.of(TXID, new BlockTransaction(TXID, HEIGHT - 500, new Date(1600000000000L), 0L, null)));
+        assertNull(wallet.getBirthHeight());
+        //newBlock does nothing for an invalid wallet, which would pass the assertions that nothing is reported
+        assertTrue(wallet.isValid());
+        WalletForm walletForm = new WalletForm(null, wallet);
+
+        assertFalse(reportsChanges(() -> walletForm.newBlock(new NewBlockEvent(HEIGHT, null))));
+        assertEquals(HEIGHT - 500, wallet.getBirthHeight());
+    }
+
+    /**
+     * The stored block height of a silent payments wallet is where its next scan begins, so a new block leaves it unchanged until a scan has covered it.
+     */
+    @Test
+    public void newBlockLeavesAnUnscannedSilentPaymentsWalletUnchanged() {
+        Wallet wallet = silentPaymentsWallet();
+        wallet.setStoredBlockHeight(HEIGHT - 1000);
+        //newBlock does nothing for an invalid wallet, which would pass the assertions that nothing is reported
+        assertTrue(wallet.isValid());
+        WalletForm walletForm = new WalletForm(null, wallet);
+
+        assertFalse(reportsChanges(() -> walletForm.newBlock(new NewBlockEvent(HEIGHT, null))));
+        assertEquals(HEIGHT - 1000, wallet.getStoredBlockHeight());
     }
 
     /**
