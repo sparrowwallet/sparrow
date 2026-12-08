@@ -125,8 +125,8 @@ public class BitcoinCoreDialog extends ServerUrlDialog {
         }
     }
 
-    protected void setServerAlias(Server server) {
-        Config.get().setCoreServerAlias(server);
+    protected boolean setServerAlias(Server server) {
+        return Config.get().setCoreServerAlias(server);
     }
 
     protected Protocol getProtocol() {

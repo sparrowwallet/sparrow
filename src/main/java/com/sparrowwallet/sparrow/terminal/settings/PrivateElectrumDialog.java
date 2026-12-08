@@ -90,8 +90,8 @@ public class PrivateElectrumDialog extends ServerUrlDialog {
         }
     }
 
-    protected void setServerAlias(Server server) {
-        Config.get().setElectrumServerAlias(server);
+    protected boolean setServerAlias(Server server) {
+        return Config.get().setElectrumServerAlias(server);
     }
 
     protected Protocol getProtocol() {

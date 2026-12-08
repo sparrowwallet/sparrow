@@ -114,7 +114,7 @@ public class Config {
         return new File(configDir, CONFIG_FILENAME);
     }
 
-    private static Config load() {
+    static Config load() {
         File configFile = getConfigFile();
         if(configFile.exists()) {
             try {
@@ -123,6 +123,10 @@ public class Config {
                 reader.close();
 
                 if(config != null) {
+                    config.recentCoreServers = getUniquelyAliased(config.recentCoreServers);
+                    config.recentElectrumServers = getUniquelyAliased(config.recentElectrumServers);
+                    config.coreServer = getWithoutAliasInUse(config.getRecentCoreServers(), config.coreServer);
+                    config.electrumServer = getWithoutAliasInUse(config.getRecentElectrumServers(), config.electrumServer);
                     return config;
                 }
             } catch(Exception e) {
@@ -581,7 +585,7 @@ public class Config {
     }
 
     public void setCoreServer(Server coreServer) {
-        this.coreServer = coreServer;
+        this.coreServer = getWithoutAliasInUse(getRecentCoreServers(), coreServer);
         flush();
     }
 
@@ -597,7 +601,7 @@ public class Config {
         int index = getRecentCoreServers().indexOf(coreServer);
         if(index < 0) {
             recentCoreServers.removeIf(server -> server.getHost().equals(coreServer.getHost()) && server.getAlias() == null);
-            recentCoreServers.add(coreServer);
+            recentCoreServers.add(getWithoutAliasInUse(recentCoreServers, coreServer));
             flush();
             return true;
         }
@@ -613,12 +617,19 @@ public class Config {
         }
     }
 
-    public void setCoreServerAlias(Server server) {
+    public boolean setCoreServerAlias(Server server) {
+        if(isAliasInUse(getRecentCoreServers(), server)) {
+            return false;
+        }
+
         int index = getRecentCoreServers().indexOf(server);
         if(index >= 0) {
             recentCoreServers.set(index, server);
-            flush();
+            //The configured server takes the alias where it is this server, and where it is another is not left with an alias that is now this server's
+            setCoreServer(server.equals(coreServer) ? server : coreServer);
         }
+
+        return true;
     }
 
     public CoreAuthType getCoreAuthType() {
@@ -671,7 +682,7 @@ public class Config {
     }
 
     public void setElectrumServer(Server electrumServer) {
-        this.electrumServer = electrumServer;
+        this.electrumServer = getWithoutAliasInUse(getRecentElectrumServers(), electrumServer);
         flush();
     }
 
@@ -697,7 +708,7 @@ public class Config {
         int index = getRecentElectrumServers().indexOf(electrumServer);
         if(index < 0) {
             recentElectrumServers.removeIf(server -> server.getHost().equals(electrumServer.getHost()) && server.getAlias() == null);
-            recentElectrumServers.add(electrumServer);
+            recentElectrumServers.add(getWithoutAliasInUse(recentElectrumServers, electrumServer));
             flush();
 
             return true;
@@ -714,12 +725,42 @@ public class Config {
         }
     }
 
-    public void setElectrumServerAlias(Server server) {
+    public boolean setElectrumServerAlias(Server server) {
+        if(isAliasInUse(getRecentElectrumServers(), server)) {
+            return false;
+        }
+
         int index = getRecentElectrumServers().indexOf(server);
         if(index >= 0) {
             recentElectrumServers.set(index, server);
-            flush();
+            //The configured server takes the alias where it is this server, and where it is another is not left with an alias that is now this server's
+            setElectrumServer(server.equals(electrumServer) ? server : electrumServer);
         }
+
+        return true;
+    }
+
+    //A server is chosen by its alias, so an alias names one server only
+    private static boolean isAliasInUse(List<Server> servers, Server server) {
+        return server.getAlias() != null && servers.stream().anyMatch(other -> !other.equals(server) && server.getAlias().equals(other.getAlias()));
+    }
+
+    private static Server getWithoutAliasInUse(List<Server> servers, Server server) {
+        return server != null && isAliasInUse(servers, server) ? new Server(server.getUrl()) : server;
+    }
+
+    //Where a config saved before aliases were unique has an alias on several servers, it stays with the first, which is the server it has been choosing
+    private static List<Server> getUniquelyAliased(List<Server> servers) {
+        if(servers == null) {
+            return null;
+        }
+
+        List<Server> uniquelyAliased = new ArrayList<>();
+        for(Server server : servers) {
+            uniquelyAliased.add(getWithoutAliasInUse(uniquelyAliased, server));
+        }
+
+        return uniquelyAliased;
     }
 
     public File getElectrumServerCert() {

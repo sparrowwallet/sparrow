@@ -3,6 +3,8 @@ package com.sparrowwallet.sparrow.terminal.settings;
 import com.google.common.net.HostAndPort;
 import com.googlecode.lanterna.TerminalSize;
 import com.googlecode.lanterna.gui2.*;
+import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.io.Server;
 import com.sparrowwallet.sparrow.net.Protocol;
 
@@ -64,8 +66,9 @@ public abstract class ServerUrlDialog extends ServerProxyDialog {
         });
         alias.setTextChangeListener((newText, changedByUserInteraction) -> {
             Server currentServer = getCurrentServer();
-            if(currentServer != null && host.getSelectedItem() != null && currentServer.equals(host.getSelectedItem().getServer())) {
-                setServerAlias(currentServer);
+            //An alias that is another server's is not set, and the alias as it was before the last character was entered is not left in its place
+            if(currentServer != null && host.getSelectedItem() != null && currentServer.equals(host.getSelectedItem().getServer()) && !setServerAlias(currentServer)) {
+                setServerAlias(new Server(currentServer.getUrl()));
             }
             setServerConfig();
         });
@@ -74,18 +77,28 @@ public abstract class ServerUrlDialog extends ServerProxyDialog {
     @Override
     protected void onDone() {
         setServerConfig();
+        showAliasInUse();
         super.onDone();
     }
 
     @Override
     protected void onTest() {
         setServerConfig();
+        showAliasInUse();
         super.onTest();
+    }
+
+    //The server is configured without an alias entered for it that is another server's
+    private void showAliasInUse() {
+        Server currentServer = getCurrentServer();
+        if(currentServer != null && currentServer.getAlias() != null && currentServer.equals(Config.get().getServer()) && Config.get().getServer().getAlias() == null) {
+            AppServices.showErrorDialog("Alias already in use", "Another server has the alias " + currentServer.getAlias() + ". This server has been saved without an alias.");
+        }
     }
 
     protected abstract void setServerConfig();
 
-    protected abstract void setServerAlias(Server server);
+    protected abstract boolean setServerAlias(Server server);
 
     protected abstract Protocol getProtocol();
 

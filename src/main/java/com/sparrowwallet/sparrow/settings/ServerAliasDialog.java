@@ -6,6 +6,7 @@ import com.sparrowwallet.sparrow.glyphfont.FontAwesome5;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.io.Server;
 import com.sparrowwallet.sparrow.net.ServerType;
+import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
@@ -28,6 +29,7 @@ public class ServerAliasDialog extends Dialog<Server> {
     private final ServerType serverType;
     private final TableView<ServerEntry> serverTable;
     private final Button closeButton;
+    private boolean aliasInUseShowing;
 
     public ServerAliasDialog(ServerType serverType) {
         this.serverType = serverType;
@@ -150,7 +152,7 @@ public class ServerAliasDialog extends Dialog<Server> {
         }
     }
 
-    private static class ServerEntry {
+    private class ServerEntry {
         private final Server server;
         private final StringProperty labelProperty = new SimpleStringProperty();
 
@@ -164,10 +166,19 @@ public class ServerAliasDialog extends Dialog<Server> {
                 }
 
                 Server newServer = new Server(server.getUrl(), alias);
-                if(serverType == ServerType.BITCOIN_CORE) {
-                    Config.get().setCoreServerAlias(newServer);
-                } else {
-                    Config.get().setElectrumServerAlias(newServer);
+                boolean aliasSet = serverType == ServerType.BITCOIN_CORE ? Config.get().setCoreServerAlias(newServer) : Config.get().setElectrumServerAlias(newServer);
+                if(!aliasSet) {
+                    //The alias is that of another server, so this server keeps the alias it had. The cell shows the text entered until the table is refreshed
+                    labelProperty.set(oldValue);
+                    //Ending the edit commits the text entered a second time, which is reported once
+                    if(!aliasInUseShowing) {
+                        aliasInUseShowing = true;
+                        Platform.runLater(() -> {
+                            serverTable.refresh();
+                            AppServices.showErrorDialog("Alias already in use", "Another server has the alias " + newValue + ". Enter a different alias for this server.");
+                            aliasInUseShowing = false;
+                        });
+                    }
                 }
             });
         }
