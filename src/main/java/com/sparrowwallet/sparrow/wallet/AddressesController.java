@@ -22,9 +22,10 @@ import org.slf4j.LoggerFactory;
 import java.io.*;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
+import java.util.Map;
 import java.util.ResourceBundle;
 
 public class AddressesController extends WalletFormController implements Initializable {
@@ -161,13 +162,18 @@ public class AddressesController extends WalletFormController implements Initial
             try(FileOutputStream outputStream = new FileOutputStream(file)) {
                 CsvWriter writer = new CsvWriter(outputStream, ',', StandardCharsets.UTF_8);
                 writer.writeRecord(new String[] {"Index", "Payment Address", "Derivation", "Label"});
+                //The entries are indexed once rather than searched for every address
+                Map<Integer, Entry> labelEntries = new HashMap<>();
+                for(Entry entry : getWalletForm().getNodeEntry(keyPurpose).getChildren()) {
+                    labelEntries.putIfAbsent(((NodeEntry)entry).getNode().getIndex(), entry);
+                }
+
                 for(WalletNode indexNode : purposeNode.getChildren()) {
                     writer.write(Integer.toString(indexNode.getIndex()));
                     writer.write(indexNode.getAddress().toString());
                     writer.write(getDerivationPath(indexNode));
-                    Optional<Entry> optLabelEntry = getWalletForm().getNodeEntry(keyPurpose).getChildren().stream()
-                            .filter(entry -> ((NodeEntry)entry).getNode().getIndex() == indexNode.getIndex()).findFirst();
-                    writer.write(optLabelEntry.isPresent() ? optLabelEntry.get().getLabel() : indexNode.getLabel());
+                    Entry labelEntry = labelEntries.get(indexNode.getIndex());
+                    writer.write(labelEntry != null ? labelEntry.getLabel() : indexNode.getLabel());
                     writer.endRecord();
                 }
                 writer.close();
