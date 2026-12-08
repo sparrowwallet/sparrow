@@ -334,6 +334,11 @@ public class WalletForm {
     }
 
     private List<WalletNode> updateWallet(Integer blockHeight, Wallet currentWallet, Wallet previousWallet, List<WalletNode> nestedHistoryChangedNodes) {
+        Integer scannedBlockHeight = updateBlockHeight(blockHeight, currentWallet);
+        return notifyIfChanged(scannedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);
+    }
+
+    private Integer updateBlockHeight(Integer blockHeight, Wallet currentWallet) {
         OptionalInt min = currentWallet.getTransactions().values().stream().filter(blockTx -> blockTx.getHeight() > 0).mapToInt(BlockTransaction::getHeight).min();
         if(min.isPresent() && (currentWallet.getBirthHeight() == null || min.getAsInt() < currentWallet.getBirthHeight())) {
             currentWallet.setBirthHeight(min.getAsInt());
@@ -347,7 +352,7 @@ public class WalletForm {
             currentWallet.setStoredBlockHeight(scannedBlockHeight);
         }
 
-        return notifyIfChanged(scannedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);
+        return scannedBlockHeight;
     }
 
     private List<WalletNode> notifyIfChanged(Integer blockHeight, Wallet currentWallet, Wallet previousWallet, List<WalletNode> nestedHistoryChangedNodes) {
@@ -639,7 +644,13 @@ public class WalletForm {
     public void newBlock(NewBlockEvent event) {
         //Check if wallet is valid to avoid saving wallets in initial setup
         if(wallet.isValid()) {
-            updateWallet(event.getHeight(), wallet, wallet.copy(), Collections.emptyList());
+            //A new block changes only the stored block height, so the wallet is not copied and compared against itself as for a history update
+            Integer previousBlockHeight = wallet.getStoredBlockHeight();
+            Integer blockHeight = updateBlockHeight(event.getHeight(), wallet);
+            if(blockHeight != null && !blockHeight.equals(previousBlockHeight)) {
+                Platform.runLater(() -> EventManager.get().post(new WalletBlockHeightChangedEvent(wallet, blockHeight)));
+                Platform.runLater(() -> EventManager.get().post(new WalletDataChangedEvent(wallet)));
+            }
         }
     }
 
