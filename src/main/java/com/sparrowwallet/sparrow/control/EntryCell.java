@@ -76,7 +76,7 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
             setGraphic(null);
         } else {
             if(entry instanceof TransactionEntry transactionEntry) {
-                //Determining whether all inputs are from the wallet requires all of the wallet's outputs, so do it once for both the context menu and the action button
+                //Determine whether the fee can be increased once for both the context menu and the action button
                 boolean canIncreaseFee = transactionEntry.getBlockTransaction().getHeight() <= 0 && canIncreaseFee(transactionEntry);
                 if(transactionEntry.getBlockTransaction().getHeight() == -1) {
                     setText("Unconfirmed Parent");
@@ -458,7 +458,7 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
 
     private static boolean canIncreaseFee(TransactionEntry transactionEntry) {
         BlockTransaction blockTransaction = transactionEntry.getBlockTransaction();
-        return canRBF(blockTransaction, transactionEntry.getWallet()) && Config.get().isIncludeMempoolOutputs() && transactionEntry.getWallet().allInputsFromWallet(blockTransaction.getHash());
+        return canRBF(blockTransaction, transactionEntry.getWallet()) && Config.get().isIncludeMempoolOutputs() && transactionEntry.isAllInputsFromWallet();
     }
 
     private static boolean canRBF(BlockTransaction blockTransaction, Wallet wallet) {

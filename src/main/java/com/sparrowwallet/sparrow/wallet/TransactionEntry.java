@@ -3,6 +3,7 @@ package com.sparrowwallet.sparrow.wallet;
 import com.google.common.eventbus.Subscribe;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.protocol.HashIndex;
+import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.protocol.TransactionInput;
 import com.sparrowwallet.drongo.protocol.TransactionOutput;
 import com.sparrowwallet.drongo.wallet.*;
@@ -114,6 +115,25 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
 
     public boolean isCoinbase() {
         return blockTransaction.getTransaction() != null && !blockTransaction.getTransaction().getInputs().isEmpty() && blockTransaction.getTransaction().getInputs().get(0).isCoinBase();
+    }
+
+    /**
+     * Determines whether every input of the transaction spends an output of the wallet. The entry has an input child for each of them, keyed by the
+     * spending input, so this is answered without retrieving all of the wallet's outputs as Wallet.allInputsFromWallet does. As there, a spend recorded at
+     * another height than the transaction's, as while the wallet is between two history updates, is not counted.
+     *
+     * @return whether the transaction was created entirely from inputs that reference outputs belonging to the wallet
+     */
+    public boolean isAllInputsFromWallet() {
+        Transaction transaction = blockTransaction.getTransaction();
+        if(transaction == null) {
+            return false;
+        }
+
+        Set<Long> walletInputs = getChildren().stream().map(HashIndexEntry.class::cast).filter(entry -> entry.getType() == HashIndexEntry.Type.INPUT)
+                .filter(entry -> entry.getHashIndex().getHash().equals(blockTransaction.getHash()) && entry.getHashIndex().getHeight() == blockTransaction.getHeight())
+                .map(entry -> entry.getHashIndex().getIndex()).collect(Collectors.toSet());
+        return walletInputs.size() == transaction.getInputs().size();
     }
 
     public boolean isComplete(Map<HashIndex, BlockTransactionHashIndex> walletTxos) {
