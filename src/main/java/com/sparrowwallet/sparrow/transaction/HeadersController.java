@@ -769,7 +769,12 @@ public class HeadersController extends TransactionFormController implements Init
                         BlockTransactionHashIndex receivedTxo = walletTxos.keySet().stream().filter(txo -> txo.getHash().equals(txOutput.getHash()) && txo.getIndex() == txOutput.getIndex()).findFirst().orElse(null);
                         String label = headersForm.getName() == null || (headersForm.getName().startsWith("[") && headersForm.getName().endsWith("]") && headersForm.getName().length() == 8) ? null : headersForm.getName();
                         WalletNode receiveNode = receiveOutputScripts.get(txOutput.getScript());
-                        label = receivedTxo != null ? receivedTxo.getLabel() : label;
+                        String externalOutputLabel = wallet.getExternalOutputLabel(new HashIndex(txOutput.getHash(), txOutput.getIndex()));
+                        if(receivedTxo != null) {
+                            label = receivedTxo.getLabel();
+                        } else if(externalOutputLabel != null) {
+                            label = externalOutputLabel;
+                        }
                         if(toAddress != null || spAddress != null) {
                             Payment payment;
                             if(spAddress != null) {

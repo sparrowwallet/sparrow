@@ -9,8 +9,10 @@ import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.Network;
 import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.address.Address;
+import com.sparrowwallet.drongo.bip47.PaymentCode;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
@@ -44,6 +46,7 @@ public class WalletLabelsTest {
     //Silent payments scan address at m/352'/0'/0' of the BIP39 mnemonic with fingerprint 60bcd3a7
     private static final String SP_SCAN_ADDRESS = "spscan1qu6d9s9lfd3a99nckpjw7as602lg0950wvcfwg7g4kakhsp32r57qx4853d0ylm42uewydgx6xgz0v20hgthsk2kr84f96jls3q0jywktrv8us5";
     private static final String SP_MASTER_FINGERPRINT = "60bcd3a7";
+    private static final String EXTERNAL_ADDRESS = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
     private static final byte[] SP_TWEAK = Utils.hexToBytes("1111111111111111111111111111111111111111111111111111111111111111");
 
     @TempDir
@@ -217,6 +220,186 @@ public class WalletLabelsTest {
         Assertions.assertNull(destinationWallet.fundingTxo0.getStatus());
     }
 
+    @Test
+    public void testExportExternalOutputs() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        applyLabels(testWallet);
+        Sha256Hash fundingTxid = testWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+        Sha256Hash unknownTxid = Sha256Hash.wrap("0000000000000000000000000000000000000000000000000000000000000002");
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(spendingTxid, 0), "Supplier");
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(spendingTxid, 1), "No such output");
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(unknownTxid, 0), "No such transaction");
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(fundingTxid, 0), "Since found to be received");
+
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(testWallet.walletForm)).exportWallet(testWallet.wallet, outputStream, null);
+
+        //Parsing fails on a duplicate, so that an output of the wallet is known to be exported once
+        Map<String, JsonObject> labels = parseLabels(outputStream);
+
+        JsonObject externalOutputLabel = labels.get("output:" + spendingTxid + ":0");
+        Assertions.assertEquals("Supplier", externalOutputLabel.get("label").getAsString());
+        Assertions.assertEquals(ORIGIN, externalOutputLabel.get("origin").getAsString());
+        Assertions.assertEquals(90000L, externalOutputLabel.get("value").getAsLong());
+        Assertions.assertEquals(850001, externalOutputLabel.get("height").getAsInt());
+        Assertions.assertEquals("2023-11-15T22:13:20Z", externalOutputLabel.get("time").getAsString());
+        Assertions.assertFalse(externalOutputLabel.has("keypath"), "An output paid to another has no keypath");
+        Assertions.assertFalse(externalOutputLabel.has("spendable"), "An output paid to another is not spendable or frozen");
+
+        Assertions.assertFalse(labels.containsKey("output:" + spendingTxid + ":1"));
+        Assertions.assertFalse(labels.containsKey("output:" + unknownTxid + ":0"));
+        Assertions.assertEquals("Received coins", labels.get("output:" + fundingTxid + ":0").get("label").getAsString());
+    }
+
+    @Test
+    public void testImportExternalOutputs() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+        String jsonl = String.join("\n",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"" + "a".repeat(300) + "\",\"origin\":\"wpkh([73c5da0a/84h/0h/0h])\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Wrong origin\",\"origin\":\"wpkh([00000001/84h/0h/0h])\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"spendable\":false}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":1\",\"label\":\"No such output\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":-1\",\"label\":\"No such output\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + "\",\"label\":\"Not an output\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":zero\",\"label\":\"Not an output\"}",
+                "{\"type\":\"input\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Spent input\"}",
+                "{\"type\":\"output\",\"ref\":\"" + fundingTxid + ":0\",\"label\":\"Received coins\"}",
+                "{\"type\":\"output\",\"ref\":\"" + fundingTxid + ":2\",\"label\":\"Change of the sender\"}",
+                "{\"type\":\"output\",\"ref\":\"0000000000000000000000000000000000000000000000000000000000000002:0\",\"label\":\"No such transaction\"}");
+
+        new WalletLabels(List.of(testWallet.walletForm)).importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+
+        //Only an output of a transaction the wallet funded, which the wallet does not itself own, takes a label here
+        Assertions.assertEquals(Map.of(new HashIndex(testWallet.spendingBlkTx.getHash(), 0), "a".repeat(255)), testWallet.wallet.getExternalOutputLabels());
+        Assertions.assertEquals("Received coins", testWallet.fundingTxo0.getLabel());
+        Assertions.assertEquals("Spent input", testWallet.spendingTxi.getLabel());
+    }
+
+    @Test
+    public void testOutputOfTheWalletIsNotExternal() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+
+        //Record the output of the transaction the wallet funded as one of its own, as its change is
+        BlockTransactionHashIndex changeTxo = new BlockTransactionHashIndex(spendingTxid, 850001, testWallet.spendingBlkTx.getDate(), null, 0, 90000L);
+        testWallet.receiveNode1.getTransactionOutputs().add(changeTxo);
+
+        String jsonl = "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Change\"}";
+        new WalletLabels(List.of(testWallet.walletForm)).importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+
+        Assertions.assertEquals("Change", changeTxo.getLabel());
+        Assertions.assertTrue(testWallet.wallet.getExternalOutputLabels().isEmpty());
+
+        //A label stored for the output before the wallet found it to be its own is not exported alongside that of the coin
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(spendingTxid, 0), "Supplier");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(testWallet.walletForm)).exportWallet(testWallet.wallet, outputStream, null);
+        long exported = outputStream.toString(StandardCharsets.UTF_8).lines()
+                .filter(line -> line.contains("\"ref\":\"" + spendingTxid + ":0\"") && line.contains("\"type\":\"output\"")).count();
+        Assertions.assertEquals(1, exported);
+        Assertions.assertEquals("Change", parseLabels(outputStream).get("output:" + spendingTxid + ":0").get("label").getAsString());
+    }
+
+    /**
+     * A transaction the server listed but did not return is held by the wallet without its contents.
+     */
+    @Test
+    public void testExternalOutputOfAnUnfetchedTransaction() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash unfetchedTxid = Sha256Hash.wrap("0000000000000000000000000000000000000000000000000000000000000002");
+        testWallet.wallet.updateTransactions(Map.of(unfetchedTxid, new BlockTransaction(Sha256Hash.ZERO_HASH, 0, null, null, null)));
+
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+        String jsonl = String.join("\n",
+                "{\"type\":\"tx\",\"ref\":\"" + fundingTxid + "\",\"label\":\"Funding transaction\"}",
+                "{\"type\":\"output\",\"ref\":\"" + unfetchedTxid + ":0\",\"label\":\"Unfetched\"}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Supplier\"}");
+        new WalletLabels(List.of(testWallet.walletForm)).importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+
+        Assertions.assertEquals("Funding transaction", testWallet.fundingBlkTx.getLabel());
+        Assertions.assertEquals(Map.of(new HashIndex(testWallet.spendingBlkTx.getHash(), 0), "Supplier"), testWallet.wallet.getExternalOutputLabels());
+
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(unfetchedTxid, 0), "Unfetched");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(testWallet.walletForm)).exportWallet(testWallet.wallet, outputStream, null);
+
+        Map<String, JsonObject> labels = parseLabels(outputStream);
+        Assertions.assertFalse(labels.containsKey("output:" + unfetchedTxid + ":0"));
+        Assertions.assertEquals("Supplier", labels.get("output:" + spendingTxid + ":0").get("label").getAsString());
+    }
+
+    /**
+     * A transaction that was replaced stays among those the wallet holds, though the coin it spent is now recorded as spent by its replacement.
+     */
+    @Test
+    public void testExternalOutputOfAReplacedTransaction() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Transaction replacedTx = new Transaction();
+        replacedTx.addInput(testWallet.fundingBlkTx.getHash(), 0, new Script(new byte[0]));
+        replacedTx.addOutput(95000L, Address.fromString(EXTERNAL_ADDRESS));
+        Sha256Hash replacedTxid = replacedTx.getTxId();
+        testWallet.wallet.updateTransactions(Map.of(replacedTxid, new BlockTransaction(replacedTxid, 0, null, null, replacedTx)));
+        Assertions.assertEquals(testWallet.spendingBlkTx.getHash(), testWallet.fundingTxo0.getSpentBy().getHash());
+
+        String jsonl = "{\"type\":\"output\",\"ref\":\"" + replacedTxid + ":0\",\"label\":\"Supplier\"}";
+        new WalletLabels(List.of(testWallet.walletForm)).importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+        Assertions.assertTrue(testWallet.wallet.getExternalOutputLabels().isEmpty());
+
+        //A label recorded before the transaction was replaced is still stored
+        testWallet.wallet.setExternalOutputLabel(new HashIndex(replacedTxid, 0), "Supplier");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(testWallet.walletForm)).exportWallet(testWallet.wallet, outputStream, null);
+        Assertions.assertFalse(parseLabels(outputStream).containsKey("output:" + replacedTxid + ":0"));
+    }
+
+    @Test
+    public void testExternalOutputsRoundTrip() throws Exception {
+        TestWallet sourceWallet = createTestWallet();
+        HashIndex externalOutput = new HashIndex(sourceWallet.spendingBlkTx.getHash(), 0);
+        sourceWallet.wallet.setExternalOutputLabel(externalOutput, "Supplier");
+
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(sourceWallet.walletForm)).exportWallet(sourceWallet.wallet, outputStream, null);
+
+        //Importing an xpub label requires the AppServices singleton, which is not available outside the UI
+        String exported = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> !line.contains("\"type\":\"xpub\"")).collect(Collectors.joining("\n"));
+
+        TestWallet destinationWallet = createTestWallet();
+        Assertions.assertTrue(destinationWallet.wallet.getExternalOutputLabels().isEmpty());
+        new WalletLabels(List.of(destinationWallet.walletForm)).importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+
+        Assertions.assertEquals(Map.of(externalOutput, "Supplier"), destinationWallet.wallet.getExternalOutputLabels());
+    }
+
+    /**
+     * A coin received to a payment code is held by a nested wallet, as is the transaction that spends it where no change returns to the master wallet.
+     */
+    @Test
+    public void testNestedWalletExternalOutputsRoundTrip() throws Exception {
+        Wallet sourceWallet = createNestedSpendWallet("nested-labels-source.json");
+        Sha256Hash spendingTxid = sourceWallet.getChildWallets().getFirst().getTransactions().values().stream()
+                .filter(blkTx -> sourceWallet.isWalletTxo(blkTx.getTransaction().getInputs().getFirst())).findFirst().orElseThrow().getHash();
+        Assertions.assertFalse(sourceWallet.getTransactions().containsKey(spendingTxid));
+        HashIndex externalOutput = new HashIndex(spendingTxid, 0);
+        sourceWallet.setExternalOutputLabel(externalOutput, "Supplier");
+
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        new WalletLabels(List.of(nestedSpendWalletForm)).exportWallet(sourceWallet, outputStream, null);
+        Assertions.assertEquals("Supplier", parseLabels(outputStream).get("output:" + spendingTxid + ":0").get("label").getAsString());
+
+        String exported = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> !line.contains("\"type\":\"xpub\"")).collect(Collectors.joining("\n"));
+
+        Wallet destinationWallet = createNestedSpendWallet("nested-labels-destination.json");
+        new WalletLabels(List.of(nestedSpendWalletForm)).importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+
+        Assertions.assertEquals(Map.of(externalOutput, "Supplier"), destinationWallet.getExternalOutputLabels());
+        Assertions.assertEquals("Supplier", destinationWallet.getChildWallets().getFirst().getExternalOutputLabel(externalOutput));
+    }
+
     private void applyLabels(TestWallet testWallet) {
         testWallet.fundingBlkTx.setLabel("Funding transaction");
         testWallet.spendingBlkTx.setLabel("Spending transaction");
@@ -258,12 +441,13 @@ public class WalletLabelsTest {
         fundingTx.addInput(Sha256Hash.wrap("0000000000000000000000000000000000000000000000000000000000000001"), 0, new Script(new byte[0]));
         fundingTx.addOutput(100000L, receiveNode0.getAddress());
         fundingTx.addOutput(200000L, receiveNode1.getAddress());
+        fundingTx.addOutput(50000L, Address.fromString(EXTERNAL_ADDRESS));
         BlockTransaction fundingBlkTx = new BlockTransaction(fundingTx.getTxId(), 850000, fundingDate, null, fundingTx);
 
         Date spendingDate = new Date(1700086400000L);
         Transaction spendingTx = new Transaction();
         spendingTx.addInput(fundingTx.getTxId(), 0, new Script(new byte[0]));
-        spendingTx.addOutput(90000L, Address.fromString("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+        spendingTx.addOutput(90000L, Address.fromString(EXTERNAL_ADDRESS));
         BlockTransaction spendingBlkTx = new BlockTransaction(spendingTx.getTxId(), 850001, spendingDate, null, spendingTx);
 
         wallet.updateTransactions(Map.of(fundingTx.getTxId(), fundingBlkTx, spendingTx.getTxId(), spendingBlkTx));
@@ -280,6 +464,46 @@ public class WalletLabelsTest {
         WalletForm walletForm = new WalletForm(storage, wallet);
 
         return new TestWallet(walletForm, wallet, receiveNode0, receiveNode1, fundingBlkTx, spendingBlkTx, fundingTxo0, fundingTxo1, spendingTxi);
+    }
+
+    private WalletForm nestedSpendWalletForm;
+
+    private Wallet createNestedSpendWallet(String fileName) throws Exception {
+        DeterministicSeed seed = new DeterministicSeed("absent essay fox snake vast pumpkin height crouch silent bulb excuse razor", "", 0, DeterministicSeed.Type.BIP39);
+        Wallet wallet = new Wallet("Nested Labels Test");
+        wallet.setPolicyType(PolicyType.SINGLE_HD);
+        wallet.setScriptType(ScriptType.P2WPKH);
+        wallet.getKeystores().add(Keystore.fromSeed(seed, PolicyType.SINGLE_HD, wallet.getScriptType().getDefaultDerivation()));
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, wallet.getKeystores(), null));
+        wallet.setStoredBlockHeight(850010);
+        Assertions.assertTrue(wallet.isValid());
+
+        PaymentCode externalPaymentCode = new PaymentCode("PM8TJS2JxQ5ztXUpBBRnpTbcUXbUHy2T1abfrb3KkAAtMEGNbey4oumH7Hc578WgQJhPjBxteQ5GHHToTYHE3A1w6p7tU6KSoFmWBVbFGjKPisZDbP97");
+        Wallet nestedWallet = wallet.addChildWallet(externalPaymentCode, ScriptType.P2WPKH, "Nested");
+        Assertions.assertTrue(nestedWallet.isNested());
+        WalletNode nestedNode = nestedWallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator().next();
+
+        Date fundingDate = new Date(1700000000000L);
+        Transaction fundingTx = new Transaction();
+        fundingTx.addInput(Sha256Hash.wrap("0000000000000000000000000000000000000000000000000000000000000001"), 0, new Script(new byte[0]));
+        fundingTx.addOutput(100000L, nestedNode.getOutputScript());
+        BlockTransaction fundingBlkTx = new BlockTransaction(fundingTx.getTxId(), 850000, fundingDate, null, fundingTx);
+
+        Date spendingDate = new Date(1700086400000L);
+        Transaction spendingTx = new Transaction();
+        spendingTx.addInput(fundingTx.getTxId(), 0, new Script(new byte[0]));
+        spendingTx.addOutput(90000L, Address.fromString(EXTERNAL_ADDRESS));
+        BlockTransaction spendingBlkTx = new BlockTransaction(spendingTx.getTxId(), 850001, spendingDate, null, spendingTx);
+
+        nestedWallet.updateTransactions(Map.of(fundingTx.getTxId(), fundingBlkTx, spendingTx.getTxId(), spendingBlkTx));
+
+        BlockTransactionHashIndex fundingTxo = new BlockTransactionHashIndex(fundingTx.getTxId(), 850000, fundingDate, null, 0, 100000L);
+        fundingTxo.setSpentBy(new BlockTransactionHashIndex(spendingTx.getTxId(), 850001, spendingDate, null, 0, 100000L));
+        nestedNode.getTransactionOutputs().add(fundingTxo);
+
+        nestedSpendWalletForm = new WalletForm(new Storage(PersistenceType.JSON, new File(tempHome.toFile(), fileName)), wallet);
+
+        return wallet;
     }
 
     private SpTestWallet createSpTestWallet() throws Exception {

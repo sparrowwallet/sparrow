@@ -13,6 +13,7 @@ import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.KeystoreLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletUtxoStatusChangedEvent;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.wallet.*;
@@ -97,17 +98,36 @@ public class WalletLabels implements WalletImport, WalletExport {
                                 .filter(ref -> !confirmingTxs.contains(ref.getHash())).map(BlockTransactionHash::getHeight).toList()));
             }
 
+            Set<HashIndex> walletOutputs = new HashSet<>();
+            Set<Sha256Hash> spendingTxids = new HashSet<>();
             for(Map.Entry<BlockTransactionHashIndex, WalletNode> txoEntry : exportWallet.getWalletTxos().entrySet()) {
                 BlockTransactionHashIndex txo = txoEntry.getKey();
                 WalletNode addressNode = txoEntry.getValue();
+                walletOutputs.add(new HashIndex(txo.getHash(), txo.getIndex()));
                 Boolean spendable = (txo.isSpent() || txo.getStatus() != Status.FROZEN) ? null : Boolean.FALSE;
                 labels.add(new InputOutputLabel(Type.output, txo.toString(), txo.getLabel(), origin, spendable, addressNode.getDerivationPath().substring(1), txo.getValue(),
                         confirmingTxs.contains(txo.getHash()) ? null : txo.getHeight(), txo.getDate(), getFiatValue(txo, fiatRates)));
 
                 if(txo.isSpent()) {
                     BlockTransactionHashIndex txi = txo.getSpentBy();
+                    spendingTxids.add(txi.getHash());
                     labels.add(new InputOutputLabel(Type.input, txi.toString(), txi.getLabel(), origin, null, addressNode.getDerivationPath().substring(1), txi.getValue(),
                             confirmingTxs.contains(txi.getHash()) ? null : txi.getHeight(), txi.getDate(), getFiatValue(txi, fiatRates)));
+                }
+            }
+
+            //The outputs paid to others by the transactions spending the coins of the wallet, which leaves out a transaction that was replaced
+            //Any that the wallet has since found to be its own are already above
+            Map<Sha256Hash, BlockTransaction> walletTransactions = exportWallet.getWalletTransactions();
+            List<HashIndex> externalOutputs = new ArrayList<>(exportWallet.getExternalOutputLabels().keySet());
+            externalOutputs.sort(Comparator.comparing(HashIndex::getHash).thenComparingLong(HashIndex::getIndex));
+            for(HashIndex externalOutput : externalOutputs) {
+                BlockTransaction blkTx = walletTransactions.get(externalOutput.getHash());
+                if(blkTx != null && blkTx.getTransaction() != null && spendingTxids.contains(externalOutput.getHash())
+                        && externalOutput.getIndex() < blkTx.getTransaction().getOutputs().size() && !walletOutputs.contains(externalOutput)) {
+                    long value = blkTx.getTransaction().getOutputs().get((int)externalOutput.getIndex()).getValue();
+                    labels.add(new InputOutputLabel(Type.output, externalOutput.toString(), exportWallet.getExternalOutputLabel(externalOutput), origin, null, null, value,
+                            confirmingTxs.contains(blkTx.getHash()) ? null : blkTx.getHeight(), blkTx.getDate(), getFiatValue(blkTx.getDate(), value, fiatRates)));
                 }
             }
         }
@@ -202,6 +222,7 @@ public class WalletLabels implements WalletImport, WalletExport {
         Map<Wallet, List<Keystore>> changedWalletKeystores = new LinkedHashMap<>();
         Map<Wallet, List<Entry>> changedWalletEntries = new LinkedHashMap<>();
         Map<Wallet, List<BlockTransactionHashIndex>> changedWalletUtxoStatuses = new LinkedHashMap<>();
+        Map<Wallet, Map<HashIndex, String>> changedWalletExternalOutputLabels = new LinkedHashMap<>();
 
         for(WalletForm walletForm : walletForms) {
             Wallet wallet = walletForm.getWallet();
@@ -217,6 +238,10 @@ public class WalletLabels implements WalletImport, WalletExport {
             addressEntries.addAll(walletForm.getNodeEntry(KeyPurpose.RECEIVE).getChildren());
             addressEntries.addAll(walletForm.getNodeEntry(KeyPurpose.CHANGE).getChildren());
             List<Entry> utxoEntries = walletForm.getWalletUtxosEntry().getChildren();
+            Wallet labelWallet = wallet.resolveMasterWallet();
+            Map<Sha256Hash, BlockTransaction> walletTransactions = labelWallet.getWalletTransactions();
+            Set<Sha256Hash> spendingTxids = labelWallet.getWalletTxos().keySet().stream().filter(BlockTransactionHashIndex::isSpent)
+                    .map(txo -> txo.getSpentBy().getHash()).collect(Collectors.toSet());
 
             for(Label label : labels) {
                 if(label.origin != null && !Origin.fromString(label.origin).equals(origin)) {
@@ -302,6 +327,17 @@ public class WalletLabels implements WalletImport, WalletExport {
                     for(Entry entry : utxoEntries) {
                         updateHashIndexEntryLabel(label, entry);
                     }
+
+                    //An output that is not the wallet's own takes a label where its transaction spends a coin of the wallet, which then paid it to another
+                    HashIndex externalOutput = label.type == Type.output && label.label != null && !label.label.isBlank() ? getOutput(label.ref) : null;
+                    BlockTransaction blkTx = externalOutput == null ? null : walletTransactions.get(externalOutput.getHash());
+                    if(blkTx != null && blkTx.getTransaction() != null && spendingTxids.contains(externalOutput.getHash())
+                            && externalOutput.getIndex() < blkTx.getTransaction().getOutputs().size()
+                            && !labelWallet.isWalletTxo(blkTx.getTransaction().getOutputs().get((int)externalOutput.getIndex()))) {
+                        String externalLabel = label.label.length() > Persistable.MAX_LABEL_LENGTH ? label.label.substring(0, Persistable.MAX_LABEL_LENGTH) : label.label;
+                        labelWallet.setExternalOutputLabel(externalOutput, externalLabel);
+                        changedWalletExternalOutputLabels.computeIfAbsent(labelWallet, w -> new LinkedHashMap<>()).put(externalOutput, externalLabel);
+                    }
                 }
             }
         }
@@ -320,6 +356,10 @@ public class WalletLabels implements WalletImport, WalletExport {
             EventManager.get().post(new WalletUtxoStatusChangedEvent(walletUtxos.getKey(), walletUtxos.getValue()));
         }
 
+        for(Map.Entry<Wallet, Map<HashIndex, String>> walletExternalOutputLabels : changedWalletExternalOutputLabels.entrySet()) {
+            EventManager.get().post(new WalletExternalOutputLabelsChangedEvent(walletExternalOutputLabels.getKey(), walletExternalOutputLabels.getValue()));
+        }
+
         return walletForms.get(0).getWallet();
     }
 
@@ -336,6 +376,22 @@ public class WalletLabels implements WalletImport, WalletExport {
 
         List<Keystore> changedKeystores = changedWalletKeystores.computeIfAbsent(wallet, w -> new ArrayList<>());
         changedKeystores.add(keystore);
+    }
+
+    private static HashIndex getOutput(String ref) {
+        int separator = ref.indexOf(':');
+        if(separator == 64 && Utils.isHex(ref.substring(0, separator))) {
+            try {
+                long index = Long.parseLong(ref.substring(separator + 1));
+                if(index >= 0) {
+                    return new HashIndex(Sha256Hash.wrap(ref.substring(0, separator)), index);
+                }
+            } catch(NumberFormatException e) {
+                //not an output reference
+            }
+        }
+
+        return null;
     }
 
     private static void updateHashIndexEntryLabel(Label label, Entry entry) {
