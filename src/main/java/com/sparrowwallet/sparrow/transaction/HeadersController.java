@@ -2018,6 +2018,29 @@ public class HeadersController extends TransactionFormController implements Init
         }
     }
 
+    /**
+     * The labels to store for the payments of a transaction sent from this wallet: those of the outputs it pays to others, where no label is stored yet.
+     * A wallet that only receives from the transaction, or one in which it has been replaced, stores none.
+     */
+    static Map<HashIndex, String> getExternalOutputLabels(Wallet labelWallet, Transaction transaction, Map<Integer, String> paymentLabels) {
+        Map<HashIndex, String> externalOutputLabels = new LinkedHashMap<>();
+        Sha256Hash txid = transaction.getTxId();
+        for(Map.Entry<Integer, String> paymentLabel : paymentLabels.entrySet()) {
+            HashIndex output = new HashIndex(txid, paymentLabel.getKey());
+            String label = paymentLabel.getValue();
+            if(paymentLabel.getKey() < transaction.getOutputs().size() && !label.isBlank() && labelWallet.getExternalOutputLabel(output) == null
+                    && !labelWallet.isWalletTxo(transaction.getOutputs().get(paymentLabel.getKey()))) {
+                externalOutputLabels.put(output, label.length() > Persistable.MAX_LABEL_LENGTH ? label.substring(0, Persistable.MAX_LABEL_LENGTH) : label);
+            }
+        }
+
+        //The coins of the wallet are searched for one the transaction spends only where there is a label to store, as this is asked on each change to its history
+        boolean spendsWalletCoin = !externalOutputLabels.isEmpty()
+                && labelWallet.getWalletTxos().keySet().stream().anyMatch(txo -> txo.isSpent() && txo.getSpentBy().getHash().equals(txid));
+
+        return spendsWalletCoin ? externalOutputLabels : Collections.emptyMap();
+    }
+
     @Subscribe
     public void walletHistoryChanged(WalletHistoryChangedEvent event) {
         //Update tx and input/output reference labels on history changed wallet if this txid matches and label is null
@@ -2060,6 +2083,16 @@ public class HeadersController extends TransactionFormController implements Init
 
             if(!changedLabelEntries.isEmpty()) {
                 Platform.runLater(() -> EventManager.get().post(new WalletEntryLabelsChangedEvent(event.getWallet(), changedLabelEntries)));
+            }
+
+            //Keep the label of each payment to another, which unlike those above has no entry in the wallet to hold it
+            if(blockTransaction != null && !outputIndexLabels.isEmpty()) {
+                Wallet labelWallet = event.getWallet().resolveMasterWallet();
+                Map<HashIndex, String> externalOutputLabels = getExternalOutputLabels(labelWallet, headersForm.getTransaction(), outputIndexLabels);
+                if(!externalOutputLabels.isEmpty()) {
+                    externalOutputLabels.forEach(labelWallet::setExternalOutputLabel);
+                    Platform.runLater(() -> EventManager.get().post(new WalletExternalOutputLabelsChangedEvent(labelWallet, externalOutputLabels)));
+                }
             }
         } else if(headersForm.getBlockTransaction() != null && headersForm.getBlockTransaction().getHeight() <= 0) {
             BlockTransaction walletTransaction = event.getWallet().getWalletTransaction(headersForm.getBlockTransaction().getHash());
