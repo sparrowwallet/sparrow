@@ -16,6 +16,7 @@ import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
+import com.sparrowwallet.drongo.wallet.Payment;
 import com.sparrowwallet.drongo.wallet.Persistable;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletModel;
@@ -23,8 +24,11 @@ import com.sparrowwallet.drongo.wallet.WalletNode;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class HeadersControllerTest {
     //BIP84 test vector account key at m/84'/0'/0'
@@ -133,6 +137,25 @@ public class HeadersControllerTest {
 
         Assertions.assertEquals(Map.of(new HashIndex(transaction.getTxId(), 0), "Supplier"),
                 HeadersController.getExternalOutputLabels(nestedWallet.resolveMasterWallet(), transaction, Map.of(0, "Supplier")));
+    }
+
+    @Test
+    public void paymentsOfTheSameAmountToTheSameAddressKeepTheirOwnLabels() throws Exception {
+        Address address = Address.fromString(EXTERNAL_ADDRESS);
+        Payment firstInvoice = new Payment(address, "Invoice 12", 10000L, false);
+        Payment secondInvoice = new Payment(address, "Invoice 13", 10000L, false);
+        Payment otherAmount = new Payment(address, "Invoice 14", 20000L, false);
+        List<Payment> createdPayments = List.of(firstInvoice, otherAmount, secondInvoice);
+
+        //The outputs of the transaction, in the order they are found in it
+        Set<Payment> matchedPayments = new HashSet<>();
+        Assertions.assertSame(firstInvoice, HeadersController.getCreatedPayment(createdPayments, matchedPayments, new Payment(address, null, 10000L, false), null));
+        Assertions.assertSame(secondInvoice, HeadersController.getCreatedPayment(createdPayments, matchedPayments, new Payment(address, null, 10000L, false), null));
+        Assertions.assertSame(otherAmount, HeadersController.getCreatedPayment(createdPayments, matchedPayments, new Payment(address, null, 20000L, false), null));
+
+        //An output with no payment left to match, or none of its amount, was not among those created
+        Assertions.assertNull(HeadersController.getCreatedPayment(createdPayments, matchedPayments, new Payment(address, null, 10000L, false), null));
+        Assertions.assertNull(HeadersController.getCreatedPayment(createdPayments, new HashSet<>(), new Payment(address, null, 30000L, false), null));
     }
 
     private static void spend(WalletNode node, Sha256Hash spendingTxid) {

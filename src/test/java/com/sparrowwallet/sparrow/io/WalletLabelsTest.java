@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.io;
 
+import com.google.common.eventbus.Subscribe;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -19,7 +20,9 @@ import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.*;
+import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.TestHome;
+import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -32,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
@@ -276,6 +280,37 @@ public class WalletLabelsTest {
         Assertions.assertEquals(Map.of(new HashIndex(testWallet.spendingBlkTx.getHash(), 0), "a".repeat(255)), testWallet.wallet.getExternalOutputLabels());
         Assertions.assertEquals("Received coins", testWallet.fundingTxo0.getLabel());
         Assertions.assertEquals("Spent input", testWallet.spendingTxi.getLabel());
+    }
+
+    /**
+     * An import reports the labels it stored on an event, without which they are not saved.
+     */
+    @Test
+    public void testImportReportsExternalOutputLabels() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+        String jsonl = String.join("\n",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Supplier\"}",
+                "{\"type\":\"output\",\"ref\":\"" + testWallet.fundingBlkTx.getHashAsString() + ":2\",\"label\":\"Change of the sender\"}");
+
+        List<WalletExternalOutputLabelsChangedEvent> events = new ArrayList<>();
+        Object subscriber = new Object() {
+            @Subscribe
+            public void walletExternalOutputLabelsChanged(WalletExternalOutputLabelsChangedEvent event) {
+                events.add(event);
+            }
+        };
+
+        EventManager.get().register(subscriber);
+        try {
+            new WalletLabels(List.of(testWallet.walletForm)).importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+        } finally {
+            EventManager.get().unregister(subscriber);
+        }
+
+        Assertions.assertEquals(1, events.size());
+        Assertions.assertSame(testWallet.wallet, events.getFirst().getWallet());
+        Assertions.assertEquals(Map.of(new HashIndex(spendingTxid, 0), "Supplier"), events.getFirst().getChangedLabels());
     }
 
     @Test

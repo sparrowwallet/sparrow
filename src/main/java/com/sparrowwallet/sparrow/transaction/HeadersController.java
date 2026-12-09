@@ -731,6 +731,7 @@ public class HeadersController extends TransactionFormController implements Init
             Map<WalletNode, Long> changeMap = new LinkedHashMap<>();
             Map<Script, WalletNode> receiveOutputScripts = wallet.getWalletOutputScripts(KeyPurpose.RECEIVE);
             Map<Script, WalletNode> changeOutputScripts = wallet.getWalletOutputScripts(wallet.getChangeKeyPurpose());
+            Set<Payment> matchedPayments = new HashSet<>();
             for(TransactionOutput txOutput : transaction.getOutputs()) {
                 WalletNode changeNode = changeOutputScripts.get(txOutput.getScript());
                 if(changeNode != null) {
@@ -785,14 +786,10 @@ public class HeadersController extends TransactionFormController implements Init
                                 payment = new Payment(toAddress, label, txOutput.getValue(), false, paymentType);
                             }
                             WalletTransaction createdTx = AppServices.get().getCreatedTransaction(selectedTxos.keySet());
-                            if(createdTx != null) {
-                                Optional<String> optLabel = createdTx.getPayments().stream()
-                                        .filter(pymt -> (pymt instanceof SilentPayment silentPayment ? silentPayment.getSilentPaymentAddress().equals(spAddress) :
-                                                pymt.getAddress().equals(payment.getAddress())) && pymt.getAmount() == payment.getAmount()).map(Payment::getLabel).findFirst();
-                                if(optLabel.isPresent()) {
-                                    payment.setLabel(optLabel.get());
-                                    outputIndexLabels.put(txOutput.getIndex(), optLabel.get());
-                                }
+                            Payment createdPayment = createdTx == null ? null : getCreatedPayment(createdTx.getPayments(), matchedPayments, payment, spAddress);
+                            if(createdPayment != null) {
+                                payment.setLabel(createdPayment.getLabel());
+                                outputIndexLabels.put(txOutput.getIndex(), createdPayment.getLabel());
                             }
                             payments.add(payment);
                             if(payment instanceof SilentPayment silentPayment) {
@@ -855,6 +852,22 @@ public class HeadersController extends TransactionFormController implements Init
         }
 
         return new BlockTransactionHashIndex(txInput.getOutpoint().getHash(), 0, null, null, txInput.getOutpoint().getIndex(), 0);
+    }
+
+    /**
+     * The payment of the transaction as it was created that an output pays, for the label it was given. Each is matched once, since the same amount may be paid
+     * to the same address more than once under different labels.
+     */
+    static Payment getCreatedPayment(List<Payment> createdPayments, Set<Payment> matchedPayments, Payment payment, SilentPaymentAddress spAddress) {
+        for(Payment createdPayment : createdPayments) {
+            boolean paysAddress = createdPayment instanceof SilentPayment silentPayment ? silentPayment.getSilentPaymentAddress().equals(spAddress) :
+                    createdPayment.getAddress().equals(payment.getAddress());
+            if(paysAddress && createdPayment.getAmount() == payment.getAmount() && createdPayment.getLabel() != null && matchedPayments.add(createdPayment)) {
+                return createdPayment;
+            }
+        }
+
+        return null;
     }
 
     private Wallet getWalletFromTransactionInputs() {
