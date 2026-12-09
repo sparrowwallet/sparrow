@@ -2069,7 +2069,7 @@ public class HeadersController extends TransactionFormController implements Init
                     outputIndexLabels.values().forEach(joiner::add);
                     name = joiner.toString();
 
-                    Matcher matcher = EntryCell.REPLACED_BY_FEE_SUFFIX.matcher(name);
+                    Matcher matcher = TransactionEntry.REPLACED_BY_FEE_SUFFIX.matcher(name);
                     name = matcher.replaceAll("$1");
                     matcher.reset();
                     if(matcher.find()) {

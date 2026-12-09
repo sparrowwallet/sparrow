@@ -37,8 +37,6 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class EntryCell extends TreeTableCell<Entry, Entry> implements ConfirmationsListener {
@@ -46,7 +44,6 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     public static final DateFormat DATE_FORMAT = new SimpleDateFormat("yyyy-MM-dd HH:mm");
-    public static final Pattern REPLACED_BY_FEE_SUFFIX = Pattern.compile("(.*?)( \\(Replaced By Fee( #)?(\\d+)?\\)).*?");
 
     private static EntryCell lastCell;
 
@@ -311,23 +308,7 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
         final long rbfChange = changeTotal;
         List<Payment> payments = externalOutputs.stream().map(txOutput -> {
             try {
-                String label = transactionEntry.getLabel() == null ? "" : transactionEntry.getLabel();
-                label = REPLACED_BY_FEE_SUFFIX.matcher(label).replaceAll("$1");
-                String[] paymentLabels = label.split(", ");
-                if(externalOutputs.size() > 1 && externalOutputs.size() == paymentLabels.length) {
-                    label = paymentLabels[externalOutputs.indexOf(txOutput)];
-                }
-                Matcher matcher = REPLACED_BY_FEE_SUFFIX.matcher(transactionEntry.getLabel() == null ? "" : transactionEntry.getLabel());
-                if(matcher.matches()) {
-                    if(matcher.groupCount() > 3 && matcher.group(4) != null) {
-                        int count = Integer.parseInt(matcher.group(4)) + 1;
-                        label += " (Replaced By Fee #" + count + ")";
-                    } else {
-                        label += " (Replaced By Fee #2)";
-                    }
-                } else {
-                    label += " (Replaced By Fee)";
-                }
+                String label = transactionEntry.getReplacementLabel(externalOutputs, txOutput);
 
                 Address address = txOutput.getScript().getToAddress();
                 if(address != null) {

@@ -19,10 +19,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class TransactionEntry extends Entry implements Comparable<TransactionEntry> {
     private static final Logger log = LoggerFactory.getLogger(TransactionEntry.class);
+    public static final Pattern REPLACED_BY_FEE_SUFFIX = Pattern.compile("(.*?)( \\(Replaced By Fee( #)?(\\d+)?\\)).*?");
 
     private final Wallet owningWallet;
     private final BlockTransaction blockTransaction;
@@ -68,6 +71,42 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
 
     public BlockTransaction getBlockTransaction() {
         return blockTransaction;
+    }
+
+    /**
+     * The label of a payment in a replacement of this transaction, which is that of the payment it replaces followed by the number of the replacement.
+     * A transaction making one payment is labelled for it, while the label of one making several is those of its payments joined together.
+     *
+     * @param replacedOutputs the outputs of this transaction that are replaced, of which those that pay an address are its payments
+     * @param paymentOutput the output replaced by the payment
+     */
+    public String getReplacementLabel(List<TransactionOutput> replacedOutputs, TransactionOutput paymentOutput) {
+        String transactionLabel = getLabel() == null ? "" : getLabel();
+        String label = REPLACED_BY_FEE_SUFFIX.matcher(transactionLabel).replaceAll("$1");
+        String[] paymentLabels = label.split(", ");
+        String storedLabel = getWallet().getExternalOutputLabel(new HashIndex(blockTransaction.getHash(), paymentOutput.getIndex()));
+        //The label of the transaction has those of its payments in the order of its outputs
+        List<TransactionOutput> paymentOutputs = replacedOutputs.stream().filter(output -> output.getScript().getToAddress() != null)
+                .sorted(Comparator.comparingInt(TransactionOutput::getIndex)).toList();
+        if(paymentOutputs.size() > 1 && storedLabel != null) {
+            //The label of the transaction cannot be divided into those of its payments where one contains the separator, or where it has been edited since
+            label = REPLACED_BY_FEE_SUFFIX.matcher(storedLabel).replaceAll("$1");
+        } else if(paymentOutputs.size() > 1 && paymentOutputs.size() == paymentLabels.length && paymentOutputs.contains(paymentOutput)) {
+            label = paymentLabels[paymentOutputs.indexOf(paymentOutput)];
+        }
+        Matcher matcher = REPLACED_BY_FEE_SUFFIX.matcher(transactionLabel);
+        if(matcher.matches()) {
+            if(matcher.groupCount() > 3 && matcher.group(4) != null) {
+                int count = Integer.parseInt(matcher.group(4)) + 1;
+                label += " (Replaced By Fee #" + count + ")";
+            } else {
+                label += " (Replaced By Fee #2)";
+            }
+        } else {
+            label += " (Replaced By Fee)";
+        }
+
+        return label;
     }
 
     @Override
