@@ -4,13 +4,20 @@ import com.google.common.eventbus.Subscribe;
 import com.sparrowwallet.drongo.ExtendedKey;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
+import com.sparrowwallet.drongo.address.Address;
+import com.sparrowwallet.drongo.address.P2TRAddress;
+import com.sparrowwallet.drongo.bip47.PaymentCode;
 import com.sparrowwallet.drongo.crypto.Argon2KeyDeriver;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
+import com.sparrowwallet.drongo.silentpayments.SilentPaymentAddress;
+import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
+import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
@@ -20,6 +27,8 @@ import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletHistoryClearedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
 import com.sparrowwallet.sparrow.io.db.DbPersistence;
@@ -39,8 +48,10 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -843,6 +854,230 @@ public class DbPersistenceTest {
             Wallet loaded = verified.loadUnencryptedWallet().getWallet();
             WalletNode loadedNode = loaded.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 0).findFirst().orElseThrow();
             Assertions.assertEquals(expected, loadedNode.getTransactionOutputs());
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    private static final Sha256Hash PAYMENT_TXID = Sha256Hash.of(new byte[] {7});
+
+    @Test
+    public void externalOutputLabelsAreSavedForEachAccount() throws Exception {
+        Storage storage = createUnencryptedWallet("Payouts");
+        Wallet wallet = createWallet("Payouts");
+        wallet.setExternalOutputLabel(new HashIndex(PAYMENT_TXID, 0), "Supplier");
+        wallet.setExternalOutputLabel(new HashIndex(PAYMENT_TXID, 3), "a".repeat(300));
+        storage.saveWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        account.setExternalOutputLabel(new HashIndex(PAYMENT_TXID, 1), "Contractor");
+        storage.saveWallet(account);
+        storage.closeAndWait();
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(Map.of(new HashIndex(PAYMENT_TXID, 0), "Supplier", new HashIndex(PAYMENT_TXID, 3), "a".repeat(255)), loaded.getExternalOutputLabels());
+            Assertions.assertEquals(Map.of(new HashIndex(PAYMENT_TXID, 1), "Contractor"), loaded.getChildWallets().getFirst().getExternalOutputLabels());
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    @Test
+    public void externalOutputLabelChangesAreWrittenOnUpdate() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Payouts." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Payouts");
+        storage.saveWallet(wallet);
+
+        HashIndex kept = new HashIndex(PAYMENT_TXID, 0);
+        HashIndex changed = new HashIndex(PAYMENT_TXID, 1);
+        HashIndex removed = new HashIndex(PAYMENT_TXID, 2);
+        updateExternalOutputLabels(persistence, storage, wallet, Map.of(kept, "Kept", changed, "Before", removed, "Removed"));
+        storage.closeAndWait();
+
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(Map.of(kept, "Kept", changed, "Before", removed, "Removed"), loaded.getExternalOutputLabels());
+
+            Map<HashIndex, String> changes = new HashMap<>();
+            changes.put(changed, "After");
+            changes.put(removed, null);
+            updateExternalOutputLabels(reopenedPersistence, reopened, loaded, changes);
+
+            //Clearing the history of the wallet leaves the labels of its payments in place
+            loaded.clearHistory();
+            ((DbPersistence)reopenedPersistence).walletHistoryCleared(new WalletHistoryClearedEvent(loaded, loaded.copy(), reopened.getWalletId(loaded)));
+            reopenedPersistence.updateWallet(reopened, loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Assertions.assertEquals(Map.of(kept, "Kept", changed, "After"), loadExternalOutputLabels(storage.getWalletFile()));
+    }
+
+    @Test
+    public void externalOutputLabelChangesOfAnAccountAreWrittenToItsOwnSchema() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Payouts." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Payouts");
+        storage.saveWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        storage.saveWallet(account);
+
+        HashIndex output = new HashIndex(PAYMENT_TXID, 0);
+        updateExternalOutputLabels(persistence, storage, account, Map.of(output, "Contractor"));
+        storage.closeAndWait();
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertTrue(loaded.getExternalOutputLabels().isEmpty());
+            Assertions.assertEquals(Map.of(output, "Contractor"), loaded.getChildWallets().getFirst().getExternalOutputLabels());
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    /**
+     * The settings of a wallet are edited on a copy, which replaces the wallet in a full save once they are applied. A label recorded for a payment
+     * made while the settings were open is not in that copy.
+     */
+    @Test
+    public void externalOutputLabelAddedAfterASettingsCopySurvivesItsSave() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Payouts." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Payouts");
+        HashIndex removed = new HashIndex(PAYMENT_TXID, 0);
+        HashIndex added = new HashIndex(PAYMENT_TXID, 1);
+        wallet.setExternalOutputLabel(removed, "Removed");
+        storage.saveWallet(wallet);
+
+        //No update is queued for the changes, so that what is stored depends only on the save of the copy
+        Wallet settingsCopy = wallet.copy();
+        wallet.setExternalOutputLabel(added, "Added");
+        wallet.setExternalOutputLabel(removed, null);
+
+        settingsCopy.clearNodes(wallet);
+        storage.saveWallet(settingsCopy.copy());
+        storage.closeAndWait();
+
+        Assertions.assertEquals(Map.of(added, "Added"), loadExternalOutputLabels(storage.getWalletFile()));
+    }
+
+    @Test
+    public void externalOutputLabelsOfANestedWalletAreSavedWithItsMaster() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Payouts." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createSeedWallet("Payouts");
+        Wallet nested = addNestedWallet(wallet);
+
+        HashIndex masterOutput = new HashIndex(PAYMENT_TXID, 0);
+        HashIndex nestedOutput = new HashIndex(PAYMENT_TXID, 1);
+        wallet.setExternalOutputLabel(masterOutput, "From master");
+        nested.setExternalOutputLabel(nestedOutput, "From nested");
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        storage.closeAndWait();
+
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".externalOutputLabel"));
+        Assertions.assertEquals(2, countRows(storage.getWalletFile(), "wallet_master.externalOutputLabel"));
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Wallet loadedNested = loaded.getChildWallets().getFirst();
+            Assertions.assertTrue(loadedNested.isNested());
+            Assertions.assertEquals(Map.of(masterOutput, "From master", nestedOutput, "From nested"), loaded.getExternalOutputLabels());
+            Assertions.assertEquals("From nested", loadedNested.getExternalOutputLabel(nestedOutput));
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    //Silent payments scan address at m/352'/0'/0' of the BIP39 mnemonic with fingerprint 60bcd3a7
+    private static final String SP_SCAN_ADDRESS = "spscan1qu6d9s9lfd3a99nckpjw7as602lg0950wvcfwg7g4kakhsp32r57qx4853d0ylm42uewydgx6xgz0v20hgthsk2kr84f96jls3q0jywktrv8us5";
+
+    @Test
+    public void silentPaymentAddressesOfANestedWalletAreSavedWithItsMaster() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Payments." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createSeedWallet("Payments");
+        Wallet nested = addNestedWallet(wallet);
+
+        SilentPaymentAddress silentPaymentAddress = SilentPaymentScanAddress.fromKeyString(SP_SCAN_ADDRESS).getSilentPaymentAddress();
+        Address masterPaid = new P2TRAddress(Sha256Hash.of(new byte[] {8}).getBytes());
+        Address nestedPaid = new P2TRAddress(Sha256Hash.of(new byte[] {9}).getBytes());
+        wallet.addSilentPaymentAddress(masterPaid, silentPaymentAddress);
+        nested.addSilentPaymentAddress(nestedPaid, silentPaymentAddress);
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        storage.closeAndWait();
+
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".silentPaymentAddress"));
+        Assertions.assertEquals(2, countRows(storage.getWalletFile(), "wallet_master.silentPaymentAddress"));
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Wallet loadedNested = loaded.getChildWallets().getFirst();
+            Assertions.assertTrue(loadedNested.isNested());
+            Assertions.assertEquals(Map.of(masterPaid, silentPaymentAddress, nestedPaid, silentPaymentAddress), loaded.getSilentPaymentAddresses());
+            Assertions.assertEquals(silentPaymentAddress, loadedNested.getSilentPaymentAddress(nestedPaid));
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    private static Wallet createSeedWallet(String walletName) throws Exception {
+        DeterministicSeed seed = new DeterministicSeed("absent essay fox snake vast pumpkin height crouch silent bulb excuse razor", "", 0, DeterministicSeed.Type.BIP39);
+        Wallet wallet = new Wallet(walletName);
+        wallet.setPolicyType(PolicyType.SINGLE_HD);
+        wallet.setScriptType(ScriptType.P2WPKH);
+        wallet.getKeystores().add(Keystore.fromSeed(seed, PolicyType.SINGLE_HD, wallet.getScriptType().getDefaultDerivation()));
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, wallet.getKeystores(), null));
+
+        return wallet;
+    }
+
+    private static Wallet addNestedWallet(Wallet wallet) throws Exception {
+        PaymentCode externalPaymentCode = new PaymentCode("PM8TJS2JxQ5ztXUpBBRnpTbcUXbUHy2T1abfrb3KkAAtMEGNbey4oumH7Hc578WgQJhPjBxteQ5GHHToTYHE3A1w6p7tU6KSoFmWBVbFGjKPisZDbP97");
+        Wallet nested = wallet.addChildWallet(externalPaymentCode, ScriptType.P2WPKH, "Nested");
+        Assertions.assertTrue(nested.isNested());
+
+        return nested;
+    }
+
+    private static int countRows(File walletFile, String table) throws Exception {
+        String path = walletFile.getAbsolutePath();
+        String url = "jdbc:h2:" + path.substring(0, path.length() - ".mv.db".length()) + ";DATABASE_TO_UPPER=false;DB_CLOSE_ON_EXIT=FALSE";
+        try(Connection connection = DriverManager.getConnection(url, "sa", ""); Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery("select count(*) from " + table)) {
+            Assertions.assertTrue(rs.next());
+            return rs.getInt(1);
+        }
+    }
+
+    private static void updateExternalOutputLabels(Persistence persistence, Storage storage, Wallet wallet, Map<HashIndex, String> changes) throws Exception {
+        changes.forEach(wallet::setExternalOutputLabel);
+        ((DbPersistence)persistence).walletExternalOutputLabelsChanged(new WalletExternalOutputLabelsChangedEvent(wallet, changes));
+        persistence.updateWallet(storage, wallet);
+    }
+
+    private static Map<HashIndex, String> loadExternalOutputLabels(File walletFile) throws Exception {
+        Storage verified = new Storage(PersistenceType.DB, walletFile);
+        try {
+            return verified.loadUnencryptedWallet().getWallet().getExternalOutputLabels();
         } finally {
             verified.closeAndWait();
         }

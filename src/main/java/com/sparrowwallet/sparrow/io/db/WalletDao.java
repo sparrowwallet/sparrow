@@ -34,6 +34,9 @@ public interface WalletDao {
     SilentPaymentAddressDao createSilentPaymentAddressDao();
 
     @CreateSqlObject
+    ExternalOutputLabelDao createExternalOutputLabelDao();
+
+    @CreateSqlObject
     WalletConfigDao createWalletConfigDao();
 
     @CreateSqlObject
@@ -126,6 +129,8 @@ public interface WalletDao {
 
         wallet.getSilentPaymentAddresses().putAll(createSilentPaymentAddressDao().getAll());
 
+        wallet.getExternalOutputLabels().putAll(createExternalOutputLabelDao().getAll());
+
         wallet.setWalletConfig(createWalletConfigDao().getForWalletId(wallet.getId()));
 
         Map<TableType, WalletTable> walletTables = createWalletTableDao().getForWalletId(wallet.getId());
@@ -150,6 +155,7 @@ public interface WalletDao {
             createBlockTransactionDao().addBlockTransactions(wallet);
             createDetachedLabelDao().clearAndAddAll(wallet);
             createSilentPaymentAddressDao().clearAndAddAll(wallet);
+            createExternalOutputLabelDao().clearAndAddAll(wallet);
             createWalletConfigDao().addWalletConfig(wallet);
             createWalletTableDao().addWalletTables(wallet);
             createMixConfigDao().addMixConfig(wallet);

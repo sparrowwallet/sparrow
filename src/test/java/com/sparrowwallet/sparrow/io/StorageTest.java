@@ -6,7 +6,9 @@ import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.ScriptType;
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
@@ -267,6 +269,29 @@ public class StorageTest extends IoTest {
         File backupDir = createBackupDir("SavingsXold-20250101120000.mv.db");
 
         assertBackups(backupDir, PersistenceType.DB, "Savings.old.mv.db");
+    }
+
+    @Test
+    public void jsonWalletNeitherWritesNorReadsExternalOutputLabels() throws Exception {
+        File walletsDir = Files.createDirectory(tempDir.resolve("wallets")).toFile();
+        Wallet labelled = watchOnly("Labelled", existingXpub);
+        labelled.setExternalOutputLabel(new HashIndex(Sha256Hash.of(new byte[] {7}), 0), "Supplier");
+        File json = writeJsonWallet(new File(walletsDir, "Labelled.json"), labelled);
+
+        String contents = Files.readString(json.toPath());
+        Assertions.assertFalse(contents.contains("externalOutputLabels"));
+
+        int end = contents.lastIndexOf('}');
+        Files.writeString(json.toPath(), contents.substring(0, end) + ",\"externalOutputLabels\": {\"" + Sha256Hash.of(new byte[] {7}) + ":0\": \"Supplier\"}" + contents.substring(end));
+
+        Storage storage = new Storage(json);
+        try {
+            Wallet wallet = storage.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(PersistenceType.DB, storage.getType());
+            Assertions.assertTrue(wallet.getExternalOutputLabels().isEmpty());
+        } finally {
+            storage.closeAndWait();
+        }
     }
 
     @Test

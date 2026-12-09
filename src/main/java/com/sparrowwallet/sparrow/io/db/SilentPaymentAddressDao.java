@@ -26,15 +26,18 @@ public interface SilentPaymentAddressDao {
     default void clearAndAddAll(Wallet wallet) {
         clear();
 
-        List<byte[]> addresses = new ArrayList<>();
-        List<byte[]> silentPaymentAddresses = new ArrayList<>();
-        for(Map.Entry<Address, SilentPaymentAddress> entry : wallet.getSilentPaymentAddresses().entrySet()) {
-            addresses.add(entry.getKey().getData());
-            silentPaymentAddresses.add(entry.getValue().serialize());
-        }
+        //The silent payment addresses of a nested wallet are those of its master wallet, and are stored there only
+        if(!wallet.isNested()) {
+            List<byte[]> addresses = new ArrayList<>();
+            List<byte[]> silentPaymentAddresses = new ArrayList<>();
+            for(Map.Entry<Address, SilentPaymentAddress> entry : wallet.getSilentPaymentAddresses().entrySet()) {
+                addresses.add(entry.getKey().getData());
+                silentPaymentAddresses.add(entry.getValue().serialize());
+            }
 
-        if(!addresses.isEmpty()) {
-            insertSilentPaymentAddresses(addresses, silentPaymentAddresses);
+            if(!addresses.isEmpty()) {
+                insertSilentPaymentAddresses(addresses, silentPaymentAddresses);
+            }
         }
     }
 }

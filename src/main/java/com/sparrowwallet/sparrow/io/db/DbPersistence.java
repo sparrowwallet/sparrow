@@ -7,6 +7,7 @@ import com.sparrowwallet.drongo.crypto.Argon2KeyDeriver;
 import com.sparrowwallet.drongo.crypto.AsymmetricKeyDeriver;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.crypto.InvalidPasswordException;
+import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.EventManager;
@@ -448,6 +449,13 @@ public class DbPersistence implements Persistence {
                 if(dirtyPersistables.silentPaymentAddresses) {
                     SilentPaymentAddressDao silentPaymentAddressDao = handle.attach(SilentPaymentAddressDao.class);
                     silentPaymentAddressDao.clearAndAddAll(wallet);
+                }
+
+                if(!dirtyPersistables.externalOutputLabels.isEmpty()) {
+                    ExternalOutputLabelDao externalOutputLabelDao = handle.attach(ExternalOutputLabelDao.class);
+                    for(Map.Entry<HashIndex, String> labelEntry : dirtyPersistables.externalOutputLabels.entrySet()) {
+                        externalOutputLabelDao.addOrUpdate(labelEntry.getKey(), labelEntry.getValue());
+                    }
                 }
 
                 if(dirtyPersistables.walletTable != null) {
@@ -1210,6 +1218,13 @@ public class DbPersistence implements Persistence {
         }
     }
 
+    @Subscribe
+    public void walletExternalOutputLabelsChanged(WalletExternalOutputLabelsChangedEvent event) {
+        if(persistsFor(event.getWallet())) {
+            updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).externalOutputLabels.putAll(event.getChangedLabels()));
+        }
+    }
+
     private static class DirtyPersistables {
         public boolean deleteAccount;
         public boolean clearHistory;
@@ -1229,6 +1244,7 @@ public class DbPersistence implements Persistence {
         public final List<Keystore> encryptionKeystores = new ArrayList<>();
         public final List<Keystore> registrationKeystores = new ArrayList<>();
         public boolean silentPaymentAddresses;
+        public final Map<HashIndex, String> externalOutputLabels = new HashMap<>();
 
         public String toString() {
             return "Dirty Persistables" +
@@ -1251,7 +1267,8 @@ public class DbPersistence implements Persistence {
                     "\nKeystore labels:" + labelKeystores.stream().map(Keystore::getLabel).collect(Collectors.toList()) +
                     "\nKeystore encryptions:" + encryptionKeystores.stream().map(Keystore::getLabel).collect(Collectors.toList()) +
                     "\nKeystore registrations:" + registrationKeystores.stream().map(Keystore::getDeviceRegistration).collect(Collectors.toList()) +
-                    "\nSilent payment addresses:" + silentPaymentAddresses;
+                    "\nSilent payment addresses:" + silentPaymentAddresses +
+                    "\nExternal output labels:" + externalOutputLabels.keySet();
         }
     }
 
