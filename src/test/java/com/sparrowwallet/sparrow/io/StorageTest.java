@@ -10,6 +10,7 @@ import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
+import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
 import com.sparrowwallet.drongo.wallet.Wallet;
@@ -21,10 +22,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.*;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Currency;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -289,6 +292,29 @@ public class StorageTest extends IoTest {
             Wallet wallet = storage.loadUnencryptedWallet().getWallet();
             Assertions.assertEquals(PersistenceType.DB, storage.getType());
             Assertions.assertTrue(wallet.getExternalOutputLabels().isEmpty());
+        } finally {
+            storage.closeAndWait();
+        }
+    }
+
+    @Test
+    public void jsonWalletNeitherWritesNorReadsFiatRates() throws Exception {
+        File walletsDir = Files.createDirectory(tempDir.resolve("wallets")).toFile();
+        Wallet rated = watchOnly("Rated", existingXpub);
+        rated.setFiatRate(Sha256Hash.of(new byte[] {7}), Currency.getInstance("USD"), new FiatRate(new BigDecimal("95000"), FiatRate.Source.USER));
+        File json = writeJsonWallet(new File(walletsDir, "Rated.json"), rated);
+
+        String contents = Files.readString(json.toPath());
+        Assertions.assertFalse(contents.contains("fiatRates"));
+
+        int end = contents.lastIndexOf('}');
+        Files.writeString(json.toPath(), contents.substring(0, end) + ",\"fiatRates\": {\"key\": {\"rate\": 1E999999999, \"source\": \"USER\"}}" + contents.substring(end));
+
+        Storage storage = new Storage(json);
+        try {
+            Wallet wallet = storage.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(PersistenceType.DB, storage.getType());
+            Assertions.assertTrue(wallet.getFiatRates().isEmpty());
         } finally {
             storage.closeAndWait();
         }

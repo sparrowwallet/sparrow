@@ -458,6 +458,13 @@ public class DbPersistence implements Persistence {
                     }
                 }
 
+                if(!dirtyPersistables.fiatRates.isEmpty()) {
+                    FiatRateDao fiatRateDao = handle.attach(FiatRateDao.class);
+                    for(Map.Entry<FiatRate.Key, FiatRate> rateEntry : dirtyPersistables.fiatRates.entrySet()) {
+                        fiatRateDao.addOrUpdate(rateEntry.getKey(), rateEntry.getValue());
+                    }
+                }
+
                 if(dirtyPersistables.walletTable != null) {
                     WalletTableDao walletTableDao = handle.attach(WalletTableDao.class);
                     walletTableDao.addOrUpdate(wallet, dirtyPersistables.walletTable.getTableType(), dirtyPersistables.walletTable);
@@ -1225,6 +1232,13 @@ public class DbPersistence implements Persistence {
         }
     }
 
+    @Subscribe
+    public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
+        if(persistsFor(event.getWallet())) {
+            updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).fiatRates.putAll(event.getChangedRates()));
+        }
+    }
+
     private static class DirtyPersistables {
         public boolean deleteAccount;
         public boolean clearHistory;
@@ -1245,6 +1259,7 @@ public class DbPersistence implements Persistence {
         public final List<Keystore> registrationKeystores = new ArrayList<>();
         public boolean silentPaymentAddresses;
         public final Map<HashIndex, String> externalOutputLabels = new HashMap<>();
+        public final Map<FiatRate.Key, FiatRate> fiatRates = new HashMap<>();
 
         public String toString() {
             return "Dirty Persistables" +
@@ -1268,7 +1283,8 @@ public class DbPersistence implements Persistence {
                     "\nKeystore encryptions:" + encryptionKeystores.stream().map(Keystore::getLabel).collect(Collectors.toList()) +
                     "\nKeystore registrations:" + registrationKeystores.stream().map(Keystore::getDeviceRegistration).collect(Collectors.toList()) +
                     "\nSilent payment addresses:" + silentPaymentAddresses +
-                    "\nExternal output labels:" + externalOutputLabels.keySet();
+                    "\nExternal output labels:" + externalOutputLabels.keySet() +
+                    "\nFiat rates:" + fiatRates.keySet();
         }
     }
 

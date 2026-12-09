@@ -400,11 +400,11 @@ public class JsonPersistence implements Persistence {
             }
         });
 
-        //The labels of outputs paid to others are stored in the database only, and are neither written to nor read from this format
+        //The labels of outputs paid to others and the fiat rates recorded for transactions are stored in the database only, and are neither written to nor read from this format
         gsonBuilder.setExclusionStrategies(new ExclusionStrategy() {
             @Override
             public boolean shouldSkipField(FieldAttributes field) {
-                return field.getDeclaringClass() == Wallet.class && field.getName().equals("externalOutputLabels");
+                return field.getDeclaringClass() == Wallet.class && (field.getName().equals("externalOutputLabels") || field.getName().equals("fiatRates"));
             }
 
             @Override

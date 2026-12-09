@@ -37,6 +37,9 @@ public interface WalletDao {
     ExternalOutputLabelDao createExternalOutputLabelDao();
 
     @CreateSqlObject
+    FiatRateDao createFiatRateDao();
+
+    @CreateSqlObject
     WalletConfigDao createWalletConfigDao();
 
     @CreateSqlObject
@@ -131,6 +134,8 @@ public interface WalletDao {
 
         wallet.getExternalOutputLabels().putAll(createExternalOutputLabelDao().getAll());
 
+        wallet.getFiatRates().putAll(createFiatRateDao().getAll());
+
         wallet.setWalletConfig(createWalletConfigDao().getForWalletId(wallet.getId()));
 
         Map<TableType, WalletTable> walletTables = createWalletTableDao().getForWalletId(wallet.getId());
@@ -156,6 +161,7 @@ public interface WalletDao {
             createDetachedLabelDao().clearAndAddAll(wallet);
             createSilentPaymentAddressDao().clearAndAddAll(wallet);
             createExternalOutputLabelDao().clearAndAddAll(wallet);
+            createFiatRateDao().clearAndAddAll(wallet);
             createWalletConfigDao().addWalletConfig(wallet);
             createWalletTableDao().addWalletTables(wallet);
             createMixConfigDao().addMixConfig(wallet);

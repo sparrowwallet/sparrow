@@ -18,6 +18,7 @@ import com.sparrowwallet.drongo.silentpayments.SilentPaymentAddress;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
+import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
@@ -28,6 +29,7 @@ import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryClearedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
@@ -42,16 +44,21 @@ import org.junit.jupiter.api.function.Executable;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.Comparator;
+import java.util.Currency;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1081,6 +1088,243 @@ public class DbPersistenceTest {
         } finally {
             verified.closeAndWait();
         }
+    }
+
+    private static final Sha256Hash RATE_TXID = Sha256Hash.of(new byte[] {11});
+    private static final Currency USD = Currency.getInstance("USD");
+    private static final Currency EUR = Currency.getInstance("EUR");
+
+    @Test
+    public void fiatRatesAreSavedInTheMasterSchemaOnly() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Rates." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createSeedWallet("Rates");
+        Wallet nested = addNestedWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+
+        Sha256Hash nestedTxid = Sha256Hash.of(new byte[] {12});
+        Sha256Hash accountTxid = Sha256Hash.of(new byte[] {13});
+        FiatRate userRate = new FiatRate(new BigDecimal("95000.12"), FiatRate.Source.USER);
+        FiatRate importedRate = new FiatRate(new BigDecimal("87654.3"), FiatRate.Source.IMPORTED);
+        FiatRate zeroRate = new FiatRate(BigDecimal.ZERO, FiatRate.Source.USER);
+        FiatRate roundedRate = FiatRate.fromValue(new BigDecimal("100"), 300_000_000L, FiatRate.Source.USER);
+        wallet.setFiatRate(RATE_TXID, USD, userRate);
+        wallet.setFiatRate(RATE_TXID, EUR, importedRate);
+        nested.setFiatRate(nestedTxid, USD, zeroRate);
+        account.setFiatRate(accountTxid, USD, roundedRate);
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        storage.saveWallet(account);
+        storage.closeAndWait();
+
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".fiatRate"));
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + account.getName() + "\".fiatRate"));
+        Assertions.assertEquals(Set.of(RATE_TXID + " USD 95000.12000000 0", RATE_TXID + " EUR 87654.30000000 1", nestedTxid + " USD 0.00000000 0", accountTxid + " USD 33.33333333 0"),
+                loadFiatRateRows(storage.getWalletFile()));
+
+        Map<FiatRate.Key, FiatRate> expected = Map.of(new FiatRate.Key(RATE_TXID, USD), userRate, new FiatRate.Key(RATE_TXID, EUR), importedRate,
+                new FiatRate.Key(nestedTxid, USD), zeroRate, new FiatRate.Key(accountTxid, USD), roundedRate);
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(expected, loaded.getFiatRates());
+            Assertions.assertEquals(2, loaded.getChildWallets().size());
+            for(Wallet loadedChild : loaded.getChildWallets()) {
+                Assertions.assertSame(loaded.getFiatRates(), loadedChild.getFiatRates());
+            }
+
+            //A rate of zero is loaded as a recorded rate
+            FiatRate loadedZeroRate = loaded.getFiatRate(nestedTxid, USD);
+            Assertions.assertNotNull(loadedZeroRate);
+            Assertions.assertEquals(0, loadedZeroRate.rate().signum());
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    @Test
+    public void fiatRateChangesAreWrittenOnUpdate() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Rates." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Rates");
+        storage.saveWallet(wallet);
+
+        FiatRate.Key kept = new FiatRate.Key(RATE_TXID, USD);
+        FiatRate.Key changed = new FiatRate.Key(RATE_TXID, EUR);
+        FiatRate.Key removed = new FiatRate.Key(Sha256Hash.of(new byte[] {12}), USD);
+        FiatRate before = new FiatRate(new BigDecimal("95000"), FiatRate.Source.IMPORTED);
+        FiatRate after = new FiatRate(new BigDecimal("96000.5"), FiatRate.Source.USER);
+        updateFiatRates(persistence, storage, wallet, Map.of(kept, before, changed, before, removed, before));
+        storage.closeAndWait();
+
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(Map.of(kept, before, changed, before, removed, before), loaded.getFiatRates());
+
+            Map<FiatRate.Key, FiatRate> changes = new HashMap<>();
+            changes.put(changed, after);
+            changes.put(removed, null);
+            updateFiatRates(reopenedPersistence, reopened, loaded, changes);
+
+            //Clearing the history of the wallet leaves the rates recorded for its transactions in place
+            loaded.clearHistory();
+            ((DbPersistence)reopenedPersistence).walletHistoryCleared(new WalletHistoryClearedEvent(loaded, loaded.copy(), reopened.getWalletId(loaded)));
+            reopenedPersistence.updateWallet(reopened, loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Assertions.assertEquals(Map.of(kept, before, changed, after), loadFiatRates(storage.getWalletFile()));
+    }
+
+    @Test
+    public void fiatRateChangesOfAnAccountAndANestedWalletAreWrittenToTheMasterSchema() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Rates." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createSeedWallet("Rates");
+        Wallet nested = addNestedWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        storage.saveWallet(account);
+
+        FiatRate.Key accountKey = new FiatRate.Key(RATE_TXID, USD);
+        FiatRate.Key nestedKey = new FiatRate.Key(Sha256Hash.of(new byte[] {12}), USD);
+        FiatRate accountRate = new FiatRate(new BigDecimal("95000"), FiatRate.Source.USER);
+        FiatRate nestedRate = new FiatRate(new BigDecimal("96000"), FiatRate.Source.USER);
+        updateFiatRates(persistence, storage, account, Map.of(accountKey, accountRate));
+        updateFiatRates(persistence, storage, nested, Map.of(nestedKey, nestedRate));
+        storage.closeAndWait();
+
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".fiatRate"));
+        Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + account.getName() + "\".fiatRate"));
+        Assertions.assertEquals(2, countRows(storage.getWalletFile(), "wallet_master.fiatRate"));
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(Map.of(accountKey, accountRate, nestedKey, nestedRate), loaded.getFiatRates());
+
+            //A transfer between accounts has the one rate on both sides
+            for(Wallet loadedChild : loaded.getChildWallets()) {
+                Assertions.assertEquals(accountRate, loadedChild.getFiatRate(RATE_TXID, USD));
+            }
+            Assertions.assertEquals(accountRate, loaded.getFiatRate(RATE_TXID, USD));
+        } finally {
+            reopened.closeAndWait();
+        }
+    }
+
+    /**
+     * The settings of a wallet are edited on a copy, which replaces the wallet in a full save once they are applied. A rate recorded while the settings
+     * were open is not in that copy.
+     */
+    @Test
+    public void fiatRateChangedAfterASettingsCopySurvivesItsSave() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Rates." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Rates");
+        FiatRate fiatRate = new FiatRate(new BigDecimal("95000"), FiatRate.Source.USER);
+        wallet.setFiatRate(RATE_TXID, USD, fiatRate);
+        storage.saveWallet(wallet);
+
+        //No update is queued for the changes, so that what is stored depends only on the save of the copy
+        Wallet settingsCopy = wallet.copy();
+        wallet.setFiatRate(RATE_TXID, EUR, fiatRate);
+        wallet.removeFiatRate(RATE_TXID, USD);
+
+        settingsCopy.clearNodes(wallet);
+        storage.saveWallet(settingsCopy.copy());
+        storage.closeAndWait();
+
+        Assertions.assertEquals(Map.of(new FiatRate.Key(RATE_TXID, EUR), fiatRate), loadFiatRates(storage.getWalletFile()));
+    }
+
+    @Test
+    public void fiatRateRowsThatWereNotWrittenByTheApplicationAreSkipped() throws Exception {
+        Storage storage = createUnencryptedWallet("Rates");
+        storage.closeAndWait();
+
+        String[] invalidRates = {"1E999999999", "-1", "1.123456789", "abc", "", "1e2", "+1", " 1", "1.", ".5", "0x10", "9".repeat(25), "\u0661\u0662"};
+        String path = storage.getWalletFile().getAbsolutePath();
+        String url = "jdbc:h2:" + path.substring(0, path.length() - ".mv.db".length()) + ";DATABASE_TO_UPPER=false;DB_CLOSE_ON_EXIT=FALSE";
+        try(Connection connection = DriverManager.getConnection(url, "sa", "");
+                PreparedStatement statement = connection.prepareStatement("insert into wallet_master.fiatRate (txid, currency, rate, source) values (?, ?, ?, ?)")) {
+            for(int i = 0; i < invalidRates.length; i++) {
+                insertFiatRateRow(statement, Sha256Hash.of(new byte[] {20, (byte)i}), "USD", invalidRates[i], 0);
+            }
+            insertFiatRateRow(statement, Sha256Hash.of(new byte[] {21}), "XXQ", "95000.00000000", 0);
+            insertFiatRateRow(statement, Sha256Hash.of(new byte[] {22}), "usd", "95000.00000000", 0);
+            insertFiatRateRow(statement, Sha256Hash.of(new byte[] {23}), "US", "95000.00000000", 0);
+            insertFiatRateRow(statement, RATE_TXID, "USD", "95000.12", 1);
+            insertFiatRateRow(statement, RATE_TXID, "EUR", "0", 7);
+            insertFiatRateRow(statement, RATE_TXID, "GBP", "9".repeat(24) + ".99999999", -1);
+        }
+
+        Map<FiatRate.Key, FiatRate> expected = Map.of(new FiatRate.Key(RATE_TXID, USD), new FiatRate(new BigDecimal("95000.12"), FiatRate.Source.IMPORTED),
+                new FiatRate.Key(RATE_TXID, EUR), new FiatRate(BigDecimal.ZERO, FiatRate.Source.IMPORTED),
+                new FiatRate.Key(RATE_TXID, Currency.getInstance("GBP")), new FiatRate(new BigDecimal("9".repeat(24) + ".99999999"), FiatRate.Source.IMPORTED));
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = Assertions.assertTimeoutPreemptively(Duration.ofSeconds(30), () -> reopened.loadUnencryptedWallet().getWallet());
+            Assertions.assertTrue(loaded.isValid());
+            Assertions.assertEquals(expected, loaded.getFiatRates());
+
+            //The skipped rows are removed when the wallet is next saved in full
+            reopened.saveWallet(loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Assertions.assertEquals(Set.of(RATE_TXID + " USD 95000.12000000 1", RATE_TXID + " EUR 0.00000000 1", RATE_TXID + " GBP " + "9".repeat(24) + ".99999999 1"), loadFiatRateRows(storage.getWalletFile()));
+    }
+
+    private static void insertFiatRateRow(PreparedStatement statement, Sha256Hash txid, String currency, String rate, int source) throws Exception {
+        statement.setBytes(1, txid.getBytes());
+        statement.setString(2, currency);
+        statement.setString(3, rate);
+        statement.setInt(4, source);
+        statement.executeUpdate();
+    }
+
+    private static void updateFiatRates(Persistence persistence, Storage storage, Wallet wallet, Map<FiatRate.Key, FiatRate> changes) throws Exception {
+        changes.forEach((key, fiatRate) -> wallet.setFiatRate(key.txid(), key.currency(), fiatRate));
+        WalletFiatRatesChangedEvent event = new WalletFiatRatesChangedEvent(wallet, changes);
+        ((DbPersistence)persistence).walletFiatRatesChanged(event);
+        persistence.updateWallet(storage, event.getWallet());
+    }
+
+    private static Map<FiatRate.Key, FiatRate> loadFiatRates(File walletFile) throws Exception {
+        Storage verified = new Storage(PersistenceType.DB, walletFile);
+        try {
+            return verified.loadUnencryptedWallet().getWallet().getFiatRates();
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    private static Set<String> loadFiatRateRows(File walletFile) throws Exception {
+        String path = walletFile.getAbsolutePath();
+        String url = "jdbc:h2:" + path.substring(0, path.length() - ".mv.db".length()) + ";DATABASE_TO_UPPER=false;DB_CLOSE_ON_EXIT=FALSE";
+        Set<String> rows = new HashSet<>();
+        try(Connection connection = DriverManager.getConnection(url, "sa", ""); Statement statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery("select txid, currency, rate, source from wallet_master.fiatRate")) {
+            while(rs.next()) {
+                rows.add(Sha256Hash.wrap(rs.getBytes("txid")) + " " + rs.getString("currency") + " " + rs.getString("rate") + " " + rs.getInt("source"));
+            }
+        }
+
+        return rows;
     }
 
     @Test
