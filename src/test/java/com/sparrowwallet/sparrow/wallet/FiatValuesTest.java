@@ -487,6 +487,137 @@ public class FiatValuesTest {
         Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, wallet(unconfirmed), new CurrencyRate(USD, 48200.0, now), USD, now));
     }
 
+    /**
+     * A labels file has the rates its writer took from an exchange source beside those stored for its transactions, at the decimal places of the currency
+     * or however many more its writer chose.
+     */
+    @Test
+    public void importedRateIsStoredUnlessItIsTheDailyRateOfTheExchangeSourceAtTheDecimalPlacesItWasWrittenWith() throws Exception {
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2026-12-07\":46000.126456,\"2026-12-08\":47000.0}}");
+        Files.writeString(new File(ratesDir, "coingecko_JPY.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2026-12-07\":7150400.5}}");
+        FiatValues fiatValues = new FiatValues(new HistoricalRateCache(ratesDir, CLOCK), () -> new CurrencyRate(USD, 48000.25));
+        ExchangeSource source = ExchangeSource.COINGECKO;
+        BlockTransaction transaction = transaction("2026-12-07T12:00:00Z");
+        BlockTransaction nextDayTransaction = transaction("2026-12-08T12:00:00Z");
+        Currency jpy = Currency.getInstance("JPY");
+        Wallet wallet = new Wallet("wallet");
+
+        for(String rate : new String[] {"46000.13", "46000.126", "46000.1265", "46000.126456", "46000.12645600", "4600012.6456E-2"}) {
+            Assertions.assertEquals(Map.of(), fiatValues.importRate(wallet, transaction, new BigDecimal(rate), source, USD), rate);
+        }
+        for(String rate : new String[] {"47000", "47000.00", "4.7E4"}) {
+            Assertions.assertEquals(Map.of(), fiatValues.importRate(wallet, nextDayTransaction, new BigDecimal(rate), source, USD), rate);
+        }
+        Assertions.assertEquals(Map.of(), fiatValues.importRate(wallet, transaction, new BigDecimal("7150401"), source, jpy));
+        Assertions.assertEquals(Map.of(), wallet.getFiatRates());
+
+        //Any other rate is a rate of the transaction's own, however close: a value of 10 BTC changed by one cent moves the rate by 0.001
+        for(String rate : new String[] {"46000.12", "46000.14", "46000.1", "46000", "4.6E4", "46000.127", "46000.127456", "0"}) {
+            Wallet storedWallet = new Wallet("wallet");
+            FiatRate importedRate = new FiatRate(new BigDecimal(rate), FiatRate.Source.IMPORTED);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), importedRate), fiatValues.importRate(storedWallet, transaction, new BigDecimal(rate), source, USD), rate);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), importedRate), storedWallet.getFiatRates(), rate);
+        }
+        Assertions.assertEquals(1, fiatValues.importRate(wallet, nextDayTransaction, new BigDecimal("47000.001"), source, USD).size());
+        Assertions.assertEquals(1, fiatValues.importRate(wallet, transaction, new BigDecimal("7150400"), source, jpy).size());
+    }
+
+    /**
+     * Earlier releases wrote the daily rate held for the local day of a transaction, having kept the daily rates of the exchange source by the local day they began in.
+     * West of UTC that is the rate of the day after the UTC day of most transactions, and east of UTC of those made in the first hours of the local day.
+     */
+    @Test
+    public void importedRateThatIsTheDailyRateOfTheDayAfterTheTransactionIsNotStored() throws Exception {
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        String rates = "{\"2026-12-06\":45000.0,\"2026-12-07\":46000.0,\"2026-12-08\":47000.126456}";
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":" + rates + "}");
+        FiatValues fiatValues = new FiatValues(new HistoricalRateCache(ratesDir, CLOCK), () -> null);
+        BlockTransaction transaction = transaction("2026-12-07T12:00:00Z");
+        FiatRate.Key key = new FiatRate.Key(TXID, USD);
+        Wallet wallet = new Wallet("wallet");
+
+        Assertions.assertEquals(Map.of(), fiatValues.importRate(wallet, transaction, new BigDecimal("47000.13"), ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(Map.of(), wallet.getFiatRates());
+
+        //An imported rate is removed by it as it is by the rate of the day
+        wallet.setFiatRate(TXID, USD, new FiatRate(new BigDecimal("50000"), FiatRate.Source.IMPORTED));
+        Assertions.assertEquals(Collections.singletonMap(key, null), fiatValues.importRate(wallet, transaction, new BigDecimal("47000.13"), ExchangeSource.COINGECKO, USD));
+
+        //The rate of the day before was never written for a transaction, nor is that of the day after where none is held for the day of the transaction to take its place
+        FiatRate dayBeforeRate = new FiatRate(new BigDecimal("45000"), FiatRate.Source.IMPORTED);
+        Assertions.assertEquals(Map.of(key, dayBeforeRate), fiatValues.importRate(wallet, transaction, new BigDecimal("45000.00"), ExchangeSource.COINGECKO, USD));
+        BlockTransaction earlier = transaction("2026-12-05T12:00:00Z");
+        Assertions.assertEquals(Map.of(key, dayBeforeRate), fiatValues.importRate(new Wallet("wallet"), earlier, new BigDecimal("45000.00"), ExchangeSource.COINGECKO, USD));
+    }
+
+    @Test
+    public void importedRateIsStoredWhereTheExchangeSourceHasNoDailyRateForTheTransaction() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> new CurrencyRate(USD, 48000.25));
+        BlockTransaction transaction = transaction("2026-12-07T12:00:00Z");
+        BigDecimal rate = new BigDecimal("46000.00");
+        FiatRate importedRate = new FiatRate(rate, FiatRate.Source.IMPORTED);
+
+        //As on a day it has no rate for, in another currency, and with no exchange source
+        BlockTransaction earlier = transaction("2026-12-01T12:00:00Z");
+        Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), importedRate), fiatValues.importRate(new Wallet("wallet"), earlier, rate, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, EUR), importedRate), fiatValues.importRate(new Wallet("wallet"), transaction, rate, ExchangeSource.COINGECKO, EUR));
+        Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), importedRate), fiatValues.importRate(new Wallet("wallet"), transaction, rate, ExchangeSource.NONE, USD));
+
+        //The current rate is the rate of no transaction, so a rate equal to it is still that of a transaction that is unconfirmed or was confirmed today
+        FiatRate currentRate = new FiatRate(new BigDecimal("48000.25"), FiatRate.Source.IMPORTED);
+        for(BlockTransaction current : new BlockTransaction[] {transaction(null), transaction("2026-12-09T10:00:00Z")}) {
+            Map<FiatRate.Key, FiatRate> changedRates = fiatValues.importRate(new Wallet("wallet"), current, new BigDecimal("48000.25"), ExchangeSource.COINGECKO, USD);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), currentRate), changedRates);
+        }
+    }
+
+    @Test
+    public void importedRateReplacesAnImportedRateAndNoRateSetByTheUserOrRecorded() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        BlockTransaction transaction = transaction("2026-12-07T12:00:00Z");
+        FiatRate.Key key = new FiatRate.Key(TXID, USD);
+
+        for(FiatRate.Source source : FiatRate.Source.values()) {
+            Wallet wallet = new Wallet("wallet");
+            FiatRate storedRate = new FiatRate(new BigDecimal("95000.12"), source);
+            wallet.setFiatRate(TXID, USD, storedRate);
+
+            FiatRate importedRate = new FiatRate(new BigDecimal("50000"), FiatRate.Source.IMPORTED);
+            Map<FiatRate.Key, FiatRate> changedRates = fiatValues.importRate(wallet, transaction, new BigDecimal("50000"), ExchangeSource.COINGECKO, USD);
+            Assertions.assertEquals(source == FiatRate.Source.IMPORTED ? Map.of(key, importedRate) : Map.of(), changedRates, source.toString());
+            Assertions.assertEquals(source == FiatRate.Source.IMPORTED ? importedRate : storedRate, wallet.getFiatRate(TXID, USD), source.toString());
+
+            //The rate already stored changes nothing
+            Assertions.assertEquals(Map.of(), fiatValues.importRate(wallet, transaction, new BigDecimal("50000.0"), ExchangeSource.COINGECKO, USD), source.toString());
+
+            //The daily rate of the exchange source in the file removes an imported rate alone
+            changedRates = fiatValues.importRate(wallet, transaction, new BigDecimal("46000.00"), ExchangeSource.COINGECKO, USD);
+            Assertions.assertEquals(source == FiatRate.Source.IMPORTED ? Collections.singletonMap(key, null) : Map.of(), changedRates, source.toString());
+            Assertions.assertEquals(source == FiatRate.Source.IMPORTED ? null : storedRate, wallet.getFiatRate(TXID, USD), source.toString());
+        }
+    }
+
+    /**
+     * A transfer between two accounts of a wallet is one transaction with one rate, whichever account the file is read into first.
+     */
+    @Test
+    public void importedRateOfAnAccountIsStoredInItsMasterWallet() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        BlockTransaction transaction = transaction("2026-12-07T12:00:00Z");
+        FiatRate.Key key = new FiatRate.Key(TXID, USD);
+        BigDecimal rate = new BigDecimal("46000.4");
+        FiatRate importedRate = new FiatRate(rate, FiatRate.Source.IMPORTED);
+
+        Wallet master = new Wallet("master");
+        Wallet account = new Wallet("account");
+        account.setMasterWallet(master);
+        Assertions.assertEquals(Map.of(key, importedRate), fiatValues.importRate(account, transaction, rate, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(Map.of(), fiatValues.importRate(master, transaction, rate, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(Map.of(key, importedRate), master.getFiatRates());
+        Assertions.assertEquals(importedRate, account.getFiatRate(TXID, USD));
+    }
+
     @Test
     public void valueHasTheSignOfTheAmountAndIsRoundedForTheCurrency() {
         Assertions.assertEquals("108.00", FiatValues.getValue(new BigDecimal("36000.0"), 300_000L, USD).toPlainString());

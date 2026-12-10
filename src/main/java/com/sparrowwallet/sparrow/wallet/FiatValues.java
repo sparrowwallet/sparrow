@@ -2,6 +2,7 @@ package com.sparrowwallet.sparrow.wallet;
 
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHash;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.AppServices;
@@ -18,6 +19,7 @@ import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Currency;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -67,7 +69,7 @@ public class FiatValues {
     /**
      * Returns the price of one bitcoin in the given currency for a transaction of the given wallet, or null where there is none.
      */
-    public Rate getRate(Wallet wallet, BlockTransaction blockTransaction, ExchangeSource exchangeSource, Currency currency) {
+    public Rate getRate(Wallet wallet, BlockTransactionHash blockTransaction, ExchangeSource exchangeSource, Currency currency) {
         FiatRate fiatRate = wallet.getFiatRate(blockTransaction.getHash(), currency);
         return fiatRate != null ? new Rate(fiatRate.rate(), fiatRate.source(), null) : getSourceRate(blockTransaction, exchangeSource, currency);
     }
@@ -75,7 +77,7 @@ public class FiatValues {
     /**
      * Returns the price of one bitcoin the exchange source has for a transaction, whatever rate is stored for it, or null where the source has none.
      */
-    public Rate getSourceRate(BlockTransaction blockTransaction, ExchangeSource exchangeSource, Currency currency) {
+    public Rate getSourceRate(BlockTransactionHash blockTransaction, ExchangeSource exchangeSource, Currency currency) {
         //The day is determined once, so that the rate returned is that of the day it is returned with
         LocalDate day = historicalRateCache.getEndedDay(blockTransaction.getDate());
         Double rate;
@@ -150,6 +152,50 @@ public class FiatValues {
 
         wallet.setFiatRate(key.txid(), currency, fiatRate);
         return Collections.singletonMap(key, fiatRate);
+    }
+
+    /**
+     * Applies a rate read from a labels file for a transaction. A file also has the rates its writer took from an exchange source, so the rate is stored as an imported rate
+     * unless it is the daily rate of the exchange source for the transaction, at the decimal places it was written with. Whether it is does not depend on the amounts of the
+     * transaction: two rates can give the same fiat value for its net amount in the wallet and different ones for the amounts it moved.
+     * The daily rate of the day after the transaction is taken for its daily rate too, as earlier releases wrote the rate of the local day of a transaction,
+     * which is the rate of its UTC day or of the day after.
+     * A rate set by the user, or recorded when the transaction was first seen, is not replaced. An imported rate is, and is removed by the daily rate of the exchange source.
+     *
+     * @param rate a rate that can be stored, as {@link FiatRate#normalise} returns
+     * @return the rates changed, keyed by transaction and currency with a null rate for one removed, which is empty where nothing changed
+     */
+    public Map<FiatRate.Key, FiatRate> importRate(Wallet wallet, BlockTransactionHash blockTransaction, BigDecimal rate, ExchangeSource exchangeSource, Currency currency) {
+        FiatRate.Key key = new FiatRate.Key(blockTransaction.getHash(), currency);
+        FiatRate storedRate = wallet.getFiatRate(key.txid(), currency);
+        //The rate of the file may be the daily rate another wallet had for the transaction, which is no better than the rate set or recorded for it here
+        if(storedRate == null || storedRate.source() == FiatRate.Source.IMPORTED) {
+            FiatRate fiatRate = new FiatRate(rate, FiatRate.Source.IMPORTED);
+            //The current rate is the rate of no transaction, so only a transaction with a daily rate has a rate of the exchange source the file could have
+            Rate sourceRate = getSourceRate(blockTransaction, exchangeSource, currency);
+            boolean dailyRate = false;
+            if(sourceRate != null && sourceRate.day() != null) {
+                //A rate is written with the decimal places of its currency at least
+                int decimalPlaces = Math.max(fiatRate.rate().stripTrailingZeros().scale(), getFractionDigits(currency));
+                for(LocalDate day : List.of(sourceRate.day(), sourceRate.day().plusDays(1))) {
+                    Double heldRate = historicalRateCache.getDailyRate(exchangeSource, currency, day);
+                    BigDecimal writtenRate = HistoricalRateCache.isValidRate(heldRate) ? BigDecimal.valueOf(heldRate).setScale(decimalPlaces, RoundingMode.HALF_UP) : null;
+                    dailyRate |= writtenRate != null && writtenRate.compareTo(fiatRate.rate()) == 0;
+                }
+            }
+
+            if(!dailyRate) {
+                if(!fiatRate.equals(storedRate)) {
+                    wallet.setFiatRate(key.txid(), currency, fiatRate);
+                    return Collections.singletonMap(key, fiatRate);
+                }
+            } else if(storedRate != null) {
+                wallet.removeFiatRate(key.txid(), currency);
+                return Collections.singletonMap(key, null);
+            }
+        }
+
+        return Map.of();
     }
 
     /**

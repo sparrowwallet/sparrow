@@ -24,7 +24,9 @@ import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.TestHome;
+import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.TransactionEntry;
@@ -44,6 +46,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -361,6 +364,324 @@ public class WalletLabelsTest {
             Config.get().setFiatCurrency(null);
             Config.get().setExchangeSource(null);
         }
+    }
+
+    /**
+     * A rate stored for a transaction is the rate of the transaction whatever exchange source and currency are selected, and is written as it is held.
+     * The fiat values of the inputs and outputs of the transaction are those at its rates.
+     */
+    @Test
+    public void exportWritesEveryRateStoredForATransactionInFullAndTheFiatValuesAtIt() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash fundingTxid = testWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+        Currency usd = Currency.getInstance("USD");
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.5}}");
+
+        testWallet.wallet.setFiatRate(fundingTxid, usd, new FiatRate(new BigDecimal("41234.56789012"), FiatRate.Source.USER));
+        testWallet.wallet.setFiatRate(fundingTxid, Currency.getInstance("GBP"), new FiatRate(BigDecimal.ZERO, FiatRate.Source.USER));
+        testWallet.wallet.setFiatRate(spendingTxid, Currency.getInstance("EUR"), new FiatRate(new BigDecimal("34000.1"), FiatRate.Source.RECORDED));
+        testWallet.wallet.setFiatRate(spendingTxid, Currency.getInstance("JPY"), new FiatRate(new BigDecimal("0.00000001"), FiatRate.Source.IMPORTED));
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(usd);
+        AppServices.onlineProperty().set(true);
+        try {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"GBP\":0,\"USD\":41234.56789012}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"EUR\":34000.1,\"JPY\":0.00000001,\"USD\":37000.50}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"GBP\":0.00,\"USD\":41.23}", labels.get("output:" + fundingTxid + ":0").get("fmv").toString());
+            Assertions.assertEquals("{\"GBP\":0.00,\"USD\":82.47}", labels.get("output:" + fundingTxid + ":1").get("fmv").toString());
+            Assertions.assertEquals("{\"EUR\":34.00,\"JPY\":0,\"USD\":37.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+
+            //The rates of the exchange source are not written while it cannot be asked for them, and the rates stored still are
+            AppServices.onlineProperty().set(false);
+            outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"GBP\":0,\"USD\":41234.56789012}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"EUR\":34000.1,\"JPY\":0.00000001}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"EUR\":34.00,\"JPY\":0}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+        } finally {
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    /**
+     * The file does not say where a rate came from, so every rate stored in the wallet it was written from is an imported rate in the wallet it is read into.
+     * The rates its writer took from the exchange source are those the reader has from it already.
+     */
+    @Test
+    public void ratesStoredForTransactionsRoundTripAsImportedRates() throws Exception {
+        TestWallet sourceWallet = createTestWallet();
+        Sha256Hash fundingTxid = sourceWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = sourceWallet.spendingBlkTx.getHash();
+        Currency usd = Currency.getInstance("USD");
+        Currency eur = Currency.getInstance("EUR");
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.126456}}");
+
+        sourceWallet.wallet.setFiatRate(fundingTxid, usd, new FiatRate(new BigDecimal("12345.67890123"), FiatRate.Source.USER));
+        sourceWallet.wallet.setFiatRate(spendingTxid, eur, new FiatRate(new BigDecimal("34000.1"), FiatRate.Source.RECORDED));
+
+        List<WalletFiatRatesChangedEvent> events = new ArrayList<>();
+        Object subscriber = new Object() {
+            @Subscribe
+            public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
+                events.add(event);
+            }
+        };
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(usd);
+        AppServices.onlineProperty().set(true);
+        EventManager.get().register(subscriber);
+        try {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(sourceWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(sourceWallet.wallet, outputStream, null);
+            Map<String, JsonObject> exportedLabels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"EUR\":34000.1,\"USD\":37000.13}", exportedLabels.get("tx:" + spendingTxid).get("rate").toString());
+            String exported = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> !line.contains("\"type\":\"xpub\"")).collect(Collectors.joining("\n"));
+
+            TestWallet destinationWallet = createTestWallet();
+            new WalletLabels(List.of(destinationWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null)
+                    .importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+
+            Map<FiatRate.Key, FiatRate> importedRates = Map.of(new FiatRate.Key(fundingTxid, usd), new FiatRate(new BigDecimal("12345.67890123"), FiatRate.Source.IMPORTED),
+                    new FiatRate.Key(spendingTxid, eur), new FiatRate(new BigDecimal("34000.1"), FiatRate.Source.IMPORTED));
+            Assertions.assertEquals(importedRates, destinationWallet.wallet.getFiatRates());
+            Assertions.assertEquals(1, events.size());
+            Assertions.assertSame(destinationWallet.wallet, events.getFirst().getWallet());
+            Assertions.assertEquals(importedRates, events.getFirst().getChangedRates());
+
+            outputStream = new ByteArrayOutputStream();
+            WalletLabels walletLabels = new WalletLabels(List.of(destinationWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null);
+            walletLabels.exportWallet(destinationWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertEquals(exportedLabels.get("tx:" + fundingTxid).get("rate"), labels.get("tx:" + fundingTxid).get("rate"));
+            Assertions.assertEquals(exportedLabels.get("tx:" + spendingTxid).get("rate"), labels.get("tx:" + spendingTxid).get("rate"));
+
+            //A second import of the file changes nothing
+            new WalletLabels(List.of(destinationWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null)
+                    .importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+            Assertions.assertEquals(importedRates, destinationWallet.wallet.getFiatRates());
+            Assertions.assertEquals(1, events.size());
+        } finally {
+            EventManager.get().unregister(subscriber);
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    /**
+     * Two rates can give the same fiat value for the net amount of a transaction where it is small, as it is for a transfer within the wallet, whose net amount is its fee.
+     * The rate stored for the transaction is still the rate of the amounts it moved.
+     */
+    @Test
+    public void rateStoredForATransactionRoundTripsWhereItGivesTheValueOfTheExchangeSourceRateForItsNetAmount() throws Exception {
+        TestWallet sourceWallet = createTestWallet();
+        Sha256Hash fundingTxid = sourceWallet.fundingBlkTx.getHash();
+        Currency usd = Currency.getInstance("USD");
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.5}}");
+
+        //300,000 sats were received, which is 108.00 at the rate of the exchange source and at the rate recorded
+        sourceWallet.wallet.setFiatRate(fundingTxid, usd, new FiatRate(new BigDecimal("36001"), FiatRate.Source.RECORDED));
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(usd);
+        AppServices.onlineProperty().set(true);
+        try {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(sourceWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(sourceWallet.wallet, outputStream, null);
+            Map<String, JsonObject> exportedLabels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"USD\":36001}", exportedLabels.get("tx:" + fundingTxid).get("rate").toString());
+            String exported = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> !line.contains("\"type\":\"xpub\"")).collect(Collectors.joining("\n"));
+
+            TestWallet destinationWallet = createTestWallet();
+            WalletLabels walletLabels = new WalletLabels(List.of(destinationWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null);
+            walletLabels.importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+            FiatRate importedRate = new FiatRate(new BigDecimal("36001"), FiatRate.Source.IMPORTED);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(fundingTxid, usd), importedRate), destinationWallet.wallet.getFiatRates());
+
+            outputStream = new ByteArrayOutputStream();
+            walletLabels.exportWallet(destinationWallet.wallet, outputStream, null);
+            Assertions.assertEquals(exportedLabels.get("tx:" + fundingTxid).get("rate"), parseLabels(outputStream).get("tx:" + fundingTxid).get("rate"));
+        } finally {
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    /**
+     * A transaction that is unconfirmed or was confirmed on the day of the export is written with the current rate, as the exchange source has no other for it yet.
+     * A wallet the file is read into later keeps that rate for it, as the rate the file has for the transaction, where the daily rate of the day would be
+     * the rate of its first moment.
+     */
+    @Test
+    public void currentRateWrittenForATransactionOfTheDayIsAnImportedRateWhereTheFileIsReadLater() throws Exception {
+        TestWallet sourceWallet = createTestWallet();
+        Sha256Hash fundingTxid = sourceWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = sourceWallet.spendingBlkTx.getHash();
+        Currency usd = Currency.getInstance("USD");
+
+        //The spending transaction confirmed on the day of the export
+        Clock clock = Clock.fixed(Instant.parse("2023-11-15T23:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2023-11-15\",\"rates\":{\"2023-11-14\":36000.0}}");
+        Clock nextDayClock = Clock.fixed(Instant.parse("2023-11-16T12:00:00Z"), ZoneOffset.UTC);
+        File nextDayRatesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(nextDayRatesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2023-11-16\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.5}}");
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(usd);
+        AppServices.onlineProperty().set(true);
+        try {
+            CurrencyRate currentRate = new CurrencyRate(usd, 37500.0);
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(sourceWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> currentRate).exportWallet(sourceWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"USD\":36000.00}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"USD\":37500.00}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"USD\":37.50}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+            String exported = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> !line.contains("\"type\":\"xpub\"")).collect(Collectors.joining("\n"));
+
+            //Read the next day, the rate of the file is not the daily rate the day now has
+            TestWallet destinationWallet = createTestWallet();
+            new WalletLabels(List.of(destinationWallet.walletForm), new HistoricalRateCache(nextDayRatesDir, nextDayClock), () -> currentRate)
+                    .importWallet(new ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)), null);
+            FiatRate importedRate = new FiatRate(new BigDecimal("37500"), FiatRate.Source.IMPORTED);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(spendingTxid, usd), importedRate), destinationWallet.wallet.getFiatRates());
+
+            //The rate recorded when the transaction was first seen is written in place of the current rate
+            sourceWallet.wallet.setFiatRate(spendingTxid, usd, new FiatRate(new BigDecimal("37400"), FiatRate.Source.RECORDED));
+            outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(sourceWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> currentRate).exportWallet(sourceWallet.wallet, outputStream, null);
+            labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"USD\":37400}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"USD\":37.40}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+        } finally {
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    @Test
+    public void importIgnoresARateThatCannotBeStoredAndKeepsTheLabelOfItsRecord() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash fundingTxid = testWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+
+        String unusableRates = String.join(",", "\"USD\":1E999999999", "\"EUR\":-5", "\"ZZZ\":100", "\"usd\":100", "\"\":100", "\"GBP\":1E-999999999", "\"JPY\":null",
+                "\"CHF\":{\"a\":1}", "\"CAD\":[1]", "\"AUD\":true", "\"NZD\":1E-20", "\"SEK\":\"abc\"", "\"NOK\":1.000000000000000000000000000000000000000");
+        String jsonl = String.join("\n",
+                "{\"type\":\"tx\",\"ref\":\"" + fundingTxid + "\",\"label\":\"Funding transaction\",\"rate\":{" + unusableRates + ",\"DKK\":9.5E4,\"PLN\":0}}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"label\":\"Rate that is a list\",\"rate\":[1]}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"rate\":\"USD\"}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"label\":\"Spending transaction\",\"rate\":5}",
+                "{\"type\":\"addr\",\"ref\":\"" + testWallet.receiveNode0.getAddress() + "\",\"label\":\"Primary address\",\"rate\":{\"USD\":1}}");
+
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        WalletLabels walletLabels = new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, Clock.systemUTC()), () -> null);
+        Assertions.assertTimeoutPreemptively(Duration.ofSeconds(20), () -> walletLabels.importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null));
+
+        Assertions.assertEquals("Funding transaction", testWallet.fundingBlkTx.getLabel());
+        Assertions.assertEquals("Spending transaction", testWallet.spendingBlkTx.getLabel());
+        Assertions.assertEquals("Primary address", testWallet.receiveNode0.getLabel());
+
+        //A rate written with an exponent is stored as any other, and a rate of zero is a rate
+        FiatRate.Key exponentKey = new FiatRate.Key(fundingTxid, Currency.getInstance("DKK"));
+        Assertions.assertEquals(Map.of(exponentKey, new FiatRate(new BigDecimal("95000"), FiatRate.Source.IMPORTED),
+                new FiatRate.Key(fundingTxid, Currency.getInstance("PLN")), new FiatRate(BigDecimal.ZERO, FiatRate.Source.IMPORTED)), testWallet.wallet.getFiatRates());
+        Assertions.assertEquals("95000.00000000", testWallet.wallet.getFiatRates().get(exponentKey).rate().toString());
+    }
+
+    /**
+     * A file has a record for every transaction, whether or not it has a label.
+     */
+    @Test
+    public void importStoresTheRateOfARecordWithNoLabelAndLeavesTheLabelOfTheTransaction() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        Sha256Hash fundingTxid = testWallet.fundingBlkTx.getHash();
+        Sha256Hash spendingTxid = testWallet.spendingBlkTx.getHash();
+        Currency usd = Currency.getInstance("USD");
+        testWallet.fundingBlkTx.setLabel("Existing label");
+
+        String jsonl = String.join("\n",
+                "{\"type\":\"tx\",\"ref\":\"" + fundingTxid + "\",\"rate\":{\"USD\":50000}}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"label\":\" \",\"rate\":{\"USD\":51000.5}}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"label\":\"\"}",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"origin\":\"wpkh([00000001/84h/0h/0h])\",\"rate\":{\"EUR\":1}}");
+
+        List<Object> labelEvents = new ArrayList<>();
+        List<WalletFiatRatesChangedEvent> rateEvents = new ArrayList<>();
+        Object subscriber = new Object() {
+            @Subscribe
+            public void walletEntryLabelsChanged(WalletEntryLabelsChangedEvent event) {
+                labelEvents.add(event);
+            }
+
+            @Subscribe
+            public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
+                rateEvents.add(event);
+            }
+        };
+
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        EventManager.get().register(subscriber);
+        try {
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, Clock.systemUTC()), () -> null)
+                    .importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+        } finally {
+            EventManager.get().unregister(subscriber);
+        }
+
+        Assertions.assertEquals("Existing label", testWallet.fundingBlkTx.getLabel());
+        Assertions.assertNull(testWallet.spendingBlkTx.getLabel());
+        Map<FiatRate.Key, FiatRate> importedRates = Map.of(new FiatRate.Key(fundingTxid, usd), new FiatRate(new BigDecimal("50000"), FiatRate.Source.IMPORTED),
+                new FiatRate.Key(spendingTxid, usd), new FiatRate(new BigDecimal("51000.5"), FiatRate.Source.IMPORTED));
+        Assertions.assertEquals(importedRates, testWallet.wallet.getFiatRates());
+        Assertions.assertEquals(List.of(), labelEvents);
+        Assertions.assertEquals(1, rateEvents.size());
+        Assertions.assertEquals(importedRates, rateEvents.getFirst().getChangedRates());
+    }
+
+    /**
+     * The transactions of a nested wallet are among those of its master wallet, which holds the rates of both.
+     */
+    @Test
+    public void rateOfATransactionOfANestedWalletIsImportedToAndExportedFromItsMasterWallet() throws Exception {
+        Wallet wallet = createNestedSpendWallet("nested-rates.json");
+        Sha256Hash spendingTxid = wallet.getChildWallets().getFirst().getTransactions().values().stream()
+                .filter(blkTx -> wallet.isWalletTxo(blkTx.getTransaction().getInputs().getFirst())).findFirst().orElseThrow().getHash();
+        Assertions.assertFalse(wallet.getTransactions().containsKey(spendingTxid));
+
+        String jsonl = "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"rate\":{\"USD\":50000.25}}";
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        WalletLabels walletLabels = new WalletLabels(List.of(nestedSpendWalletForm), new HistoricalRateCache(ratesDir, Clock.systemUTC()), () -> null);
+        walletLabels.importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+        FiatRate importedRate = new FiatRate(new BigDecimal("50000.25"), FiatRate.Source.IMPORTED);
+        Assertions.assertEquals(Map.of(new FiatRate.Key(spendingTxid, Currency.getInstance("USD")), importedRate), wallet.getFiatRates());
+
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        walletLabels.exportWallet(wallet, outputStream, null);
+        Map<String, JsonObject> labels = parseLabels(outputStream);
+        Assertions.assertEquals("{\"USD\":50000.25}", labels.get("tx:" + spendingTxid).get("rate").toString());
+        Assertions.assertEquals("{\"USD\":50.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
     }
 
     @Test
