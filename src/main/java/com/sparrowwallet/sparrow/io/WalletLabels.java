@@ -10,14 +10,15 @@ import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.*;
 import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.KeystoreLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletUtxoStatusChangedEvent;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
+import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.*;
-import org.apache.commons.lang3.time.DateUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,6 +30,7 @@ import java.text.DateFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -36,12 +38,19 @@ import java.util.stream.Stream;
 
 public class WalletLabels implements WalletImport, WalletExport {
     private static final Logger log = LoggerFactory.getLogger(WalletLabels.class);
-    private static final long ONE_DAY = 24*60*60*1000L;
 
     private final List<WalletForm> walletForms;
+    private final HistoricalRateCache historicalRateCache;
+    private final Supplier<CurrencyRate> currentRate;
 
     public WalletLabels(List<WalletForm> walletForms) {
+        this(walletForms, HistoricalRateCache.get(), AppServices::getFiatCurrencyExchangeRate);
+    }
+
+    WalletLabels(List<WalletForm> walletForms, HistoricalRateCache historicalRateCache, Supplier<CurrencyRate> currentRate) {
         this.walletForms = walletForms;
+        this.historicalRateCache = historicalRateCache;
+        this.currentRate = currentRate;
     }
 
     @Override
@@ -62,7 +71,11 @@ public class WalletLabels implements WalletImport, WalletExport {
     @Override
     public void exportWallet(Wallet wallet, OutputStream outputStream, String password) throws ExportException {
         List<Label> labels = new ArrayList<>();
-        Map<Date, Double> fiatRates = getFiatRates(walletForms);
+        Currency exportFiatCurrency = getFiatCurrency();
+        if(exportFiatCurrency != null && walletForms.stream().anyMatch(exportWalletForm -> !exportWalletForm.getWalletTransactionsEntry().getChildren().isEmpty())) {
+            historicalRateCache.update(getExchangeSource(), exportFiatCurrency);
+        }
+
         for(WalletForm exportWalletForm : walletForms) {
             Wallet exportWallet = exportWalletForm.getWallet();
             OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor(exportWallet);
@@ -86,7 +99,7 @@ public class WalletLabels implements WalletImport, WalletExport {
                 labels.add(new TransactionLabel(blkTx.getHashAsString(), blkTx.getLabel(), origin,
                         txEntry.isConfirming() ? null : blkTx.getHeight(), blkTx.getDate(),
                         getFee(walletTransactionsEntry.getWallet(), blkTx), txEntry.getValue(),
-                        getFiatValue(blkTx.getDate(), Transaction.SATOSHIS_PER_BITCOIN, fiatRates)));
+                        getFiatValue(blkTx.getDate(), Transaction.SATOSHIS_PER_BITCOIN)));
                 if(txEntry.isConfirming()) {
                     confirmingTxs.add(blkTx.getHash());
                 }
@@ -106,13 +119,13 @@ public class WalletLabels implements WalletImport, WalletExport {
                 walletOutputs.add(new HashIndex(txo.getHash(), txo.getIndex()));
                 Boolean spendable = (txo.isSpent() || txo.getStatus() != Status.FROZEN) ? null : Boolean.FALSE;
                 labels.add(new InputOutputLabel(Type.output, txo.toString(), txo.getLabel(), origin, spendable, addressNode.getDerivationPath().substring(1), txo.getValue(),
-                        confirmingTxs.contains(txo.getHash()) ? null : txo.getHeight(), txo.getDate(), getFiatValue(txo, fiatRates)));
+                        confirmingTxs.contains(txo.getHash()) ? null : txo.getHeight(), txo.getDate(), getFiatValue(txo)));
 
                 if(txo.isSpent()) {
                     BlockTransactionHashIndex txi = txo.getSpentBy();
                     spendingTxids.add(txi.getHash());
                     labels.add(new InputOutputLabel(Type.input, txi.toString(), txi.getLabel(), origin, null, addressNode.getDerivationPath().substring(1), txi.getValue(),
-                            confirmingTxs.contains(txi.getHash()) ? null : txi.getHeight(), txi.getDate(), getFiatValue(txi, fiatRates)));
+                            confirmingTxs.contains(txi.getHash()) ? null : txi.getHeight(), txi.getDate(), getFiatValue(txi)));
                 }
             }
 
@@ -127,7 +140,7 @@ public class WalletLabels implements WalletImport, WalletExport {
                         && externalOutput.getIndex() < blkTx.getTransaction().getOutputs().size() && !walletOutputs.contains(externalOutput)) {
                     long value = blkTx.getTransaction().getOutputs().get((int)externalOutput.getIndex()).getValue();
                     labels.add(new InputOutputLabel(Type.output, externalOutput.toString(), exportWallet.getExternalOutputLabel(externalOutput), origin, null, null, value,
-                            confirmingTxs.contains(blkTx.getHash()) ? null : blkTx.getHeight(), blkTx.getDate(), getFiatValue(blkTx.getDate(), value, fiatRates)));
+                            confirmingTxs.contains(blkTx.getHash()) ? null : blkTx.getHeight(), blkTx.getDate(), getFiatValue(blkTx.getDate(), value)));
                 }
             }
         }
@@ -448,34 +461,6 @@ public class WalletLabels implements WalletImport, WalletExport {
         return fee;
     }
 
-    private Map<Date, Double> getFiatRates(List<WalletForm> walletForms) {
-        ExchangeSource exchangeSource = getExchangeSource();
-        Currency fiatCurrency = getFiatCurrency();
-        Map<Date, Double> fiatRates = new HashMap<>();
-        if(fiatCurrency != null) {
-            long min = Long.MAX_VALUE;
-            long max = Long.MIN_VALUE;
-
-            for(WalletForm walletForm : walletForms) {
-                WalletTransactionsEntry walletTransactionsEntry = walletForm.getWalletTransactionsEntry();
-                if(!walletTransactionsEntry.getChildren().isEmpty()) {
-                    LongSummaryStatistics stats = walletTransactionsEntry.getChildren().stream()
-                            .map(entry -> ((TransactionEntry)entry).getBlockTransaction().getDate())
-                            .filter(Objects::nonNull)
-                            .collect(Collectors.summarizingLong(Date::getTime));
-                    min = Math.min(min, stats.getMin());
-                    max = Math.max(max, stats.getMax());
-                }
-            }
-
-            if(max > min) {
-                fiatRates = exchangeSource.getHistoricalExchangeRates(fiatCurrency, new Date(min - ONE_DAY), new Date(max));
-            }
-        }
-
-        return fiatRates;
-    }
-
     private static ExchangeSource getExchangeSource() {
         return Config.get().getExchangeSource() == null ? ExchangeSource.COINGECKO : Config.get().getExchangeSource();
     }
@@ -484,26 +469,14 @@ public class WalletLabels implements WalletImport, WalletExport {
         return getExchangeSource() == ExchangeSource.NONE || !AppServices.onlineProperty().get() ? null : Config.get().getFiatCurrency();
     }
 
-    private Map<Currency, BigDecimal> getFiatValue(TransactionEntry txEntry, Map<Date, Double> fiatRates) {
-        return getFiatValue(txEntry.getBlockTransaction().getDate(), txEntry.getValue(), fiatRates);
+    private Map<Currency, BigDecimal> getFiatValue(BlockTransactionHashIndex ref) {
+        return getFiatValue(ref.getDate(), ref.getValue());
     }
 
-    private Map<Currency, BigDecimal> getFiatValue(BlockTransactionHashIndex ref, Map<Date, Double> fiatRates) {
-        return getFiatValue(ref.getDate(), ref.getValue(), fiatRates);
-    }
-
-    private Map<Currency, BigDecimal> getFiatValue(Date date, long value, Map<Date, Double> fiatRates) {
+    private Map<Currency, BigDecimal> getFiatValue(Date date, long value) {
         Currency fiatCurrency = getFiatCurrency();
         if(fiatCurrency != null) {
-            Double dayRate = null;
-            if(date == null) {
-                if(AppServices.getFiatCurrencyExchangeRate() != null) {
-                    dayRate = AppServices.getFiatCurrencyExchangeRate().getBtcRate();
-                }
-            } else {
-                dayRate = fiatRates.get(DateUtils.truncate(date, Calendar.DAY_OF_MONTH));
-            }
-
+            Double dayRate = historicalRateCache.getRate(getExchangeSource(), fiatCurrency, date, currentRate.get());
             if(dayRate != null) {
                 BigDecimal fiatValue = BigDecimal.valueOf(dayRate * value / Transaction.SATOSHIS_PER_BITCOIN);
                 return Map.of(fiatCurrency, fiatValue.setScale(fiatCurrency.getDefaultFractionDigits(), RoundingMode.HALF_UP));

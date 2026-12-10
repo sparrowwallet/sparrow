@@ -141,6 +141,8 @@ public class AppServices {
 
     private ExchangeSource.RatesService ratesService;
 
+    private ExchangeSource.HistoricalRatesService historicalRatesService;
+
     private ElectrumServer.ConnectionService connectionService;
 
     private ElectrumServer.FeeRatesService feeRatesService;
@@ -455,7 +457,14 @@ public class AppServices {
         ratesService.setRestartOnFailure(true);
 
         ratesService.setOnSucceeded(successEvent -> {
-            EventManager.get().post(ratesService.getValue());
+            ExchangeRatesUpdatedEvent event = ratesService.getValue();
+            EventManager.get().post(event);
+
+            //The daily rates are kept up to date for as long as the current rate is being retrieved, so that those a source provides for a limited period only are held from when it is selected
+            if(event.getBtcRate() != null && (historicalRatesService == null || !historicalRatesService.isRunning())) {
+                historicalRatesService = new ExchangeSource.HistoricalRatesService(ratesService.getExchangeSource(), event.getCurrency());
+                historicalRatesService.start();
+            }
         });
 
         return ratesService;

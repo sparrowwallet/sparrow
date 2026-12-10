@@ -20,9 +20,13 @@ import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.*;
+import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
+import com.sparrowwallet.sparrow.net.ExchangeSource;
+import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -34,12 +38,18 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Currency;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.stream.Collectors;
 
 public class WalletLabelsTest {
@@ -127,6 +137,172 @@ public class WalletLabelsTest {
         Assertions.assertEquals("/0/0", inputLabel.get("keypath").getAsString());
         Assertions.assertEquals(100000L, inputLabel.get("value").getAsLong());
         Assertions.assertEquals(850001, inputLabel.get("height").getAsInt());
+    }
+
+    /**
+     * The funding transaction confirmed at 2023-11-14 22:13:20 UTC, and the spending transaction a day later. In a time zone ahead of UTC both are on the following local day.
+     */
+    @Test
+    public void exportTakesFiatRatesFromThoseHeldForTheUtcDayOfEachTransaction() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+
+        //Rates last requested on the day of the export are not requested again
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.5,\"2023-11-16\":99999.0}}");
+        File partRatesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(partRatesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-13\":35000.0,\"2023-11-15\":37000.5}}");
+
+        TimeZone defaultTimeZone = TimeZone.getDefault();
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(Currency.getInstance("USD"));
+        AppServices.onlineProperty().set(true);
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Auckland"));
+
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"USD\":36000.00}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"USD\":37000.50}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"USD\":36.00}", labels.get("output:" + fundingTxid + ":0").get("fmv").toString());
+            Assertions.assertEquals("{\"USD\":72.00}", labels.get("output:" + fundingTxid + ":1").get("fmv").toString());
+            Assertions.assertEquals("{\"USD\":37.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+
+            //A transaction on a day no rate is held for has no rate, whatever is held for the days around it
+            outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(partRatesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            labels = parseLabels(outputStream);
+            Assertions.assertFalse(labels.get("tx:" + fundingTxid).has("rate"));
+            Assertions.assertFalse(labels.get("output:" + fundingTxid + ":0").has("fmv"));
+            Assertions.assertEquals("{\"USD\":37000.50}", labels.get("tx:" + spendingTxid).get("rate").toString());
+        } finally {
+            TimeZone.setDefault(defaultTimeZone);
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    @Test
+    public void transactionsExportTakesFiatValuesFromTheRatesHeldForTheUtcDayOfEachTransaction() throws Exception {
+        TestWallet testWallet = createTestWallet();
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "mempool_space_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-16\":99999.0}}");
+
+        TimeZone defaultTimeZone = TimeZone.getDefault();
+        Config.get().setExchangeSource(ExchangeSource.MEMPOOL_SPACE);
+        Config.get().setFiatCurrency(Currency.getInstance("USD"));
+        AppServices.onlineProperty().set(true);
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Auckland"));
+
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            Assertions.assertTrue(lines.getFirst().contains("Value (USD)"), lines.getFirst());
+
+            //300,000 sats were received at a rate of 36,000, and no rate is held for the day they were spent
+            String fundingLine = lines.stream().filter(line -> line.endsWith(testWallet.fundingBlkTx.getHashAsString())).findFirst().orElseThrow();
+            String spendingLine = lines.stream().filter(line -> line.endsWith(testWallet.spendingBlkTx.getHashAsString())).findFirst().orElseThrow();
+            Assertions.assertTrue(fundingLine.startsWith("2023-11-14 22:13:20,") && fundingLine.contains(",108.00,"), fundingLine);
+            Assertions.assertTrue(spendingLine.startsWith("2023-11-15 22:13:20,") && spendingLine.contains(",," + testWallet.spendingBlkTx.getHashAsString()), spendingLine);
+        } finally {
+            TimeZone.setDefault(defaultTimeZone);
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    /**
+     * The rates service can be retrieving the rate of another currency than the one configured, for a time after the currency is changed or where the currencies of the
+     * exchange source could not be retrieved.
+     */
+    @Test
+    public void exportsUseTheCurrentRateOnlyWhereItIsInTheFiatCurrency() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+        Currency eur = Currency.getInstance("EUR");
+
+        //The spending transaction confirmed on the current day
+        Clock clock = Clock.fixed(Instant.parse("2023-11-15T23:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_EUR.json").toPath(), "{\"fetched\":\"2023-11-15\",\"rates\":{\"2023-11-14\":33000.0}}");
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(eur);
+        AppServices.onlineProperty().set(true);
+        try {
+            CurrencyRate usdRate = new CurrencyRate(Currency.getInstance("USD"), 37000.0);
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> usdRate).exportWallet(testWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"EUR\":33000.00}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertFalse(labels.get("tx:" + spendingTxid).has("rate"));
+            Assertions.assertFalse(labels.get("input:" + spendingTxid + ":0").has("fmv"));
+
+            outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> usdRate).exportWallet(testWallet.wallet, outputStream, null);
+            List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",99.00," + fundingTxid)), lines.toString());
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",," + spendingTxid)), lines.toString());
+
+            //The current rate in the fiat currency is used for the transaction confirmed today
+            CurrencyRate eurRate = new CurrencyRate(eur, 34000.0);
+            outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> eurRate).exportWallet(testWallet.wallet, outputStream, null);
+            labels = parseLabels(outputStream);
+            Assertions.assertEquals("{\"EUR\":33000.00}", labels.get("tx:" + fundingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"EUR\":34000.00}", labels.get("tx:" + spendingTxid).get("rate").toString());
+            Assertions.assertEquals("{\"EUR\":34.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+
+            outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> eurRate).exportWallet(testWallet.wallet, outputStream, null);
+            lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",-34.00," + spendingTxid)), lines.toString());
+        } finally {
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    @Test
+    public void exportLeavesOutARateTooLargeToBeOne() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "coingecko_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":1e301,\"2023-11-15\":37000.5}}");
+
+        Config.get().setExchangeSource(ExchangeSource.COINGECKO);
+        Config.get().setFiatCurrency(Currency.getInstance("USD"));
+        AppServices.onlineProperty().set(true);
+        try {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletLabels(List.of(testWallet.walletForm), new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            Map<String, JsonObject> labels = parseLabels(outputStream);
+            Assertions.assertFalse(labels.get("tx:" + fundingTxid).has("rate"));
+            Assertions.assertFalse(labels.get("output:" + fundingTxid + ":0").has("fmv"));
+            Assertions.assertEquals("{\"USD\":37000.50}", labels.get("tx:" + spendingTxid).get("rate").toString());
+
+            outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",," + fundingTxid)), lines.toString());
+        } finally {
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
     }
 
     @Test

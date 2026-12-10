@@ -9,13 +9,14 @@ import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletModel;
 import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.UnitFormat;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
+import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.Entry;
 import com.sparrowwallet.sparrow.wallet.TransactionEntry;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
 import com.sparrowwallet.sparrow.wallet.WalletTransactionsEntry;
-import org.apache.commons.lang3.time.DateUtils;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -23,20 +24,27 @@ import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.*;
-import java.util.stream.Collectors;
+import java.util.function.Supplier;
 
 public class WalletTransactions implements WalletExport {
-    private static final long ONE_DAY = 24*60*60*1000L;
     public static final DateFormat DATE_FORMAT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
 
     private final WalletForm walletForm;
+    private final HistoricalRateCache historicalRateCache;
+    private final Supplier<CurrencyRate> currentRate;
 
     static {
         DATE_FORMAT.setTimeZone(TimeZone.getTimeZone("UTC"));
     }
 
     public WalletTransactions(WalletForm walletForm) {
+        this(walletForm, HistoricalRateCache.get(), AppServices::getFiatCurrencyExchangeRate);
+    }
+
+    WalletTransactions(WalletForm walletForm, HistoricalRateCache historicalRateCache, Supplier<CurrencyRate> currentRate) {
         this.walletForm = walletForm;
+        this.historicalRateCache = historicalRateCache;
+        this.currentRate = currentRate;
     }
 
     @Override
@@ -59,13 +67,8 @@ public class WalletTransactions implements WalletExport {
         }
 
         Currency fiatCurrency = (exchangeSource == ExchangeSource.NONE || !AppServices.onlineProperty().get() ? null : Config.get().getFiatCurrency());
-        Map<Date, Double> fiatRates = new HashMap<>();
         if(fiatCurrency != null && !walletTransactionsEntry.getChildren().isEmpty()) {
-            LongSummaryStatistics stats = walletTransactionsEntry.getChildren().stream()
-                    .map(entry -> ((TransactionEntry)entry).getBlockTransaction().getDate())
-                    .filter(Objects::nonNull)
-                    .collect(Collectors.summarizingLong(Date::getTime));
-            fiatRates = exchangeSource.getHistoricalExchangeRates(fiatCurrency, new Date(stats.getMin() - ONE_DAY), new Date(stats.getMax()));
+            historicalRateCache.update(exchangeSource, fiatCurrency);
         }
 
         BitcoinUnit bitcoinUnit = Config.get().getBitcoinUnit();
@@ -96,7 +99,7 @@ public class WalletTransactions implements WalletExport {
                 Long fee = getFee(wallet, txEntry.getBlockTransaction());
                 writer.write(fee == null ? "" : getCoinValue(bitcoinUnit, fee));
                 if(fiatCurrency != null) {
-                    Double fiatValue = getFiatValue(txEntry, fiatRates);
+                    Double fiatValue = getFiatValue(txEntry, exchangeSource, fiatCurrency);
                     writer.write(fiatValue == null ? "" : getFiatValue(fiatValue));
                 }
                 writer.write(txEntry.getBlockTransaction().getHash().toString());
@@ -146,16 +149,8 @@ public class WalletTransactions implements WalletExport {
         return format.tableFormatCurrencyValue(value);
     }
 
-    private Double getFiatValue(TransactionEntry txEntry, Map<Date, Double> fiatRates) {
-        Double dayRate = null;
-        if(txEntry.getBlockTransaction().getDate() == null) {
-            if(AppServices.getFiatCurrencyExchangeRate() != null) {
-                dayRate = AppServices.getFiatCurrencyExchangeRate().getBtcRate();
-            }
-        } else {
-            dayRate = fiatRates.get(DateUtils.truncate(txEntry.getBlockTransaction().getDate(), Calendar.DAY_OF_MONTH));
-        }
-
+    private Double getFiatValue(TransactionEntry txEntry, ExchangeSource exchangeSource, Currency fiatCurrency) {
+        Double dayRate = historicalRateCache.getRate(exchangeSource, fiatCurrency, txEntry.getBlockTransaction().getDate(), currentRate.get());
         if(dayRate != null) {
             return dayRate * txEntry.getValue() / Transaction.SATOSHIS_PER_BITCOIN;
         }
