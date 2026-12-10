@@ -66,14 +66,17 @@ public class HistoricalRateCache {
     /**
      * Requests the daily rates from the exchange source if they have not yet been requested today, and adds those of any days not already held.
      * The request depends only on the rates the source provides and the days a rate is already held for, and so says nothing of the transactions they are used for.
+     *
+     * @return whether the rate of any day was added to those held
      */
-    public void update(ExchangeSource exchangeSource, Currency currency) {
-        update(exchangeSource, currency, heldDays -> exchangeSource.getHistoricalExchangeRates(currency, heldDays));
+    public boolean update(ExchangeSource exchangeSource, Currency currency) {
+        return update(exchangeSource, currency, heldDays -> exchangeSource.getHistoricalExchangeRates(currency, heldDays));
     }
 
-    void update(ExchangeSource exchangeSource, Currency currency, Function<SortedSet<LocalDate>, Map<LocalDate, Double>> fetcher) {
+    boolean update(ExchangeSource exchangeSource, Currency currency, Function<SortedSet<LocalDate>, Map<LocalDate, Double>> fetcher) {
         //A second caller waits for a request already in progress, and then has no need to make its own
         synchronized(fetchLock) {
+            SortedSet<LocalDate> heldDays = getHeldDays(exchangeSource, currency);
             LocalDate today = getToday();
             if(!today.equals(getFetched(exchangeSource, currency)) && !today.equals(getStoredFetched(exchangeSource, currency))) {
                 Map<LocalDate, Double> fetchedRates = fetcher.apply(getHeldDays(exchangeSource, currency));
@@ -81,6 +84,8 @@ public class HistoricalRateCache {
                     add(exchangeSource, currency, fetchedRates, today);
                 }
             }
+
+            return !heldDays.equals(getHeldDays(exchangeSource, currency));
         }
     }
 
@@ -90,12 +95,20 @@ public class HistoricalRateCache {
      * The current rate is that of the currency last selected, and is only a rate for the transaction if that is the currency asked for.
      */
     public Double getRate(ExchangeSource exchangeSource, Currency currency, Date date, CurrencyRate currentRate) {
-        LocalDate day = date == null ? null : date.toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
-        if(day == null || !day.isBefore(getToday())) {
+        LocalDate day = getEndedDay(date);
+        if(day == null) {
             return currentRate != null && currency.equals(currentRate.getCurrency()) ? currentRate.getBtcRate() : null;
         }
 
         return getDailyRate(exchangeSource, currency, day);
+    }
+
+    /**
+     * Returns the UTC day of the given date where that day has ended, and so has a daily rate, or null for no date and for a date that is today or later.
+     */
+    public LocalDate getEndedDay(Date date) {
+        LocalDate day = date == null ? null : date.toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
+        return day != null && day.isBefore(getToday()) ? day : null;
     }
 
     public synchronized Double getDailyRate(ExchangeSource exchangeSource, Currency currency, LocalDate day) {
@@ -214,7 +227,7 @@ public class HistoricalRateCache {
      * A source reports a rate it does not have as zero or less. A rate with more integer digits than can be recorded for a transaction is not a rate either,
      * and the fiat value of an amount at such a rate may not be a number.
      */
-    static boolean isValidRate(Double rate) {
+    public static boolean isValidRate(Double rate) {
         return rate != null && rate > 0.0 && rate < MAX_RATE;
     }
 

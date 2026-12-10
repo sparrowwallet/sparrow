@@ -1110,8 +1110,11 @@ public class DbPersistenceTest {
         FiatRate importedRate = new FiatRate(new BigDecimal("87654.3"), FiatRate.Source.IMPORTED);
         FiatRate zeroRate = new FiatRate(BigDecimal.ZERO, FiatRate.Source.USER);
         FiatRate roundedRate = FiatRate.fromValue(new BigDecimal("100"), 300_000_000L, FiatRate.Source.USER);
+        FiatRate recordedRate = new FiatRate(new BigDecimal("76543.21"), FiatRate.Source.RECORDED);
+        Currency gbp = Currency.getInstance("GBP");
         wallet.setFiatRate(RATE_TXID, USD, userRate);
         wallet.setFiatRate(RATE_TXID, EUR, importedRate);
+        wallet.setFiatRate(RATE_TXID, gbp, recordedRate);
         nested.setFiatRate(nestedTxid, USD, zeroRate);
         account.setFiatRate(accountTxid, USD, roundedRate);
         storage.saveWallet(wallet);
@@ -1121,11 +1124,11 @@ public class DbPersistenceTest {
 
         Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".fiatRate"));
         Assertions.assertEquals(0, countRows(storage.getWalletFile(), "\"wallet_" + account.getName() + "\".fiatRate"));
-        Assertions.assertEquals(Set.of(RATE_TXID + " USD 95000.12000000 0", RATE_TXID + " EUR 87654.30000000 1", nestedTxid + " USD 0.00000000 0", accountTxid + " USD 33.33333333 0"),
-                loadFiatRateRows(storage.getWalletFile()));
+        Assertions.assertEquals(Set.of(RATE_TXID + " USD 95000.12000000 0", RATE_TXID + " EUR 87654.30000000 1", RATE_TXID + " GBP 76543.21000000 2",
+                        nestedTxid + " USD 0.00000000 0", accountTxid + " USD 33.33333333 0"), loadFiatRateRows(storage.getWalletFile()));
 
         Map<FiatRate.Key, FiatRate> expected = Map.of(new FiatRate.Key(RATE_TXID, USD), userRate, new FiatRate.Key(RATE_TXID, EUR), importedRate,
-                new FiatRate.Key(nestedTxid, USD), zeroRate, new FiatRate.Key(accountTxid, USD), roundedRate);
+                new FiatRate.Key(RATE_TXID, gbp), recordedRate, new FiatRate.Key(nestedTxid, USD), zeroRate, new FiatRate.Key(accountTxid, USD), roundedRate);
         Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
         try {
             Wallet loaded = reopened.loadUnencryptedWallet().getWallet();

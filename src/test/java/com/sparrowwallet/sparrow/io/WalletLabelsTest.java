@@ -27,6 +27,7 @@ import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.HistoricalRateCache;
+import com.sparrowwallet.sparrow.wallet.TransactionEntry;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -37,6 +38,8 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -213,6 +216,53 @@ public class WalletLabelsTest {
             Assertions.assertTrue(spendingLine.startsWith("2023-11-15 22:13:20,") && spendingLine.contains(",," + testWallet.spendingBlkTx.getHashAsString()), spendingLine);
         } finally {
             TimeZone.setDefault(defaultTimeZone);
+            AppServices.onlineProperty().set(false);
+            Config.get().setFiatCurrency(null);
+            Config.get().setExchangeSource(null);
+        }
+    }
+
+    @Test
+    public void transactionsExportTakesTheFiatValueOfATransactionFromTheRateStoredForIt() throws Exception {
+        TestWallet testWallet = createTestWallet();
+        String fundingTxid = testWallet.fundingBlkTx.getHashAsString();
+        String spendingTxid = testWallet.spendingBlkTx.getHashAsString();
+        Currency usd = Currency.getInstance("USD");
+        Currency jpy = Currency.getInstance("JPY");
+
+        Clock clock = Clock.fixed(Instant.parse("2026-12-09T11:00:00Z"), ZoneOffset.UTC);
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        Files.writeString(new File(ratesDir, "mempool_space_USD.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-14\":36000.0,\"2023-11-15\":37000.0}}");
+        Files.writeString(new File(ratesDir, "mempool_space_JPY.json").toPath(), "{\"fetched\":\"2026-12-09\",\"rates\":{\"2023-11-15\":5500000.0}}");
+
+        testWallet.wallet.setFiatRate(testWallet.fundingBlkTx.getHash(), usd, new FiatRate(new BigDecimal("40000.005"), FiatRate.Source.USER));
+        testWallet.wallet.setFiatRate(testWallet.fundingBlkTx.getHash(), jpy, new FiatRate(new BigDecimal("5400180.4"), FiatRate.Source.IMPORTED));
+
+        Config.get().setExchangeSource(ExchangeSource.MEMPOOL_SPACE);
+        Config.get().setFiatCurrency(usd);
+        AppServices.onlineProperty().set(true);
+        try {
+            //300,000 sats were received at the stored rate of 40,000.005, and the transaction without a stored rate keeps the rate of its day
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            String fundingLine = lines.stream().filter(line -> line.endsWith(fundingTxid)).findFirst().orElseThrow();
+            String spendingLine = lines.stream().filter(line -> line.endsWith(spendingTxid)).findFirst().orElseThrow();
+            Assertions.assertTrue(fundingLine.endsWith(",120.00," + fundingTxid), fundingLine);
+            long spendingSats = testWallet.walletForm.getWalletTransactionsEntry().getChildren().stream()
+                    .filter(entry -> ((TransactionEntry)entry).getBlockTransaction().getHash().equals(testWallet.spendingBlkTx.getHash())).findFirst().orElseThrow().getValue();
+            BigDecimal spendingValue = new BigDecimal("37000").multiply(BigDecimal.valueOf(spendingSats)).movePointLeft(8).setScale(2, RoundingMode.HALF_UP);
+            Assertions.assertTrue(spendingSats < 0 && spendingLine.endsWith("," + spendingValue.toPlainString() + "," + spendingTxid), spendingLine);
+
+            //A value is written with the decimal places of its currency, and a rate stored for one currency is not the rate of another
+            Config.get().setFiatCurrency(jpy);
+            outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
+            Assertions.assertTrue(lines.getFirst().contains("Value (JPY)"), lines.getFirst());
+            fundingLine = lines.stream().filter(line -> line.endsWith(fundingTxid)).findFirst().orElseThrow();
+            Assertions.assertTrue(fundingLine.endsWith(",16201," + fundingTxid), fundingLine);
+        } finally {
             AppServices.onlineProperty().set(false);
             Config.get().setFiatCurrency(null);
             Config.get().setExchangeSource(null);

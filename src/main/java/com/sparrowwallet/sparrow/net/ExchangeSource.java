@@ -379,7 +379,7 @@ public enum ExchangeSource {
     /**
      * Brings the daily rates held for an exchange source and currency up to date, which requests them from the source no more than once a day.
      */
-    public static class HistoricalRatesService extends Service<Void> {
+    public static class HistoricalRatesService extends Service<Boolean> {
         private final ExchangeSource exchangeSource;
         private final Currency selectedCurrency;
 
@@ -389,11 +389,10 @@ public enum ExchangeSource {
         }
 
         @Override
-        protected Task<Void> createTask() {
+        protected Task<Boolean> createTask() {
             return new Task<>() {
-                protected Void call() {
-                    HistoricalRateCache.get().update(exchangeSource, selectedCurrency);
-                    return null;
+                protected Boolean call() {
+                    return HistoricalRateCache.get().update(exchangeSource, selectedCurrency);
                 }
             };
         }

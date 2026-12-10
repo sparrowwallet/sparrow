@@ -53,6 +53,7 @@ public class Config {
     private boolean showTransactionHex = true;
     private boolean showLoadingLog = true;
     private boolean showAddressTransactionCount = false;
+    private boolean showHistoricalFiatValues = false;
     private boolean showDeprecatedImportExport = false;
     private boolean signBsmsExports = false;
     private boolean preventSleep = false;
@@ -358,6 +359,15 @@ public class Config {
 
     public void setShowAddressTransactionCount(boolean showAddressTransactionCount) {
         this.showAddressTransactionCount = showAddressTransactionCount;
+        flush();
+    }
+
+    public boolean isShowHistoricalFiatValues() {
+        return showHistoricalFiatValues;
+    }
+
+    public void setShowHistoricalFiatValues(boolean showHistoricalFiatValues) {
+        this.showHistoricalFiatValues = showHistoricalFiatValues;
         flush();
     }
 

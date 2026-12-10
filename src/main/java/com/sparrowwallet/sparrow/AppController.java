@@ -22,6 +22,7 @@ import com.sparrowwallet.sparrow.io.*;
 import com.sparrowwallet.sparrow.io.bbqr.BBQR;
 import com.sparrowwallet.sparrow.io.bbqr.BBQRType;
 import com.sparrowwallet.sparrow.net.ElectrumServer;
+import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.Protocol;
 import com.sparrowwallet.sparrow.net.ServerType;
 import com.sparrowwallet.sparrow.settings.SettingsGroup;
@@ -31,6 +32,7 @@ import com.sparrowwallet.sparrow.transaction.TransactionController;
 import com.sparrowwallet.sparrow.transaction.TransactionData;
 import com.sparrowwallet.sparrow.transaction.TransactionView;
 import com.sparrowwallet.sparrow.wallet.Entry;
+import com.sparrowwallet.sparrow.wallet.FiatValues;
 import com.sparrowwallet.sparrow.wallet.Function;
 import com.sparrowwallet.sparrow.wallet.WalletController;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
@@ -178,6 +180,10 @@ public class AppController implements Initializable {
     @FXML
     private CheckMenuItem showTxHex;
     private static final BooleanProperty showTxHexProperty = new SimpleBooleanProperty();
+
+    @FXML
+    private CheckMenuItem showHistoricalFiatValues;
+    private static final BooleanProperty showHistoricalFiatValuesProperty = new SimpleBooleanProperty();
 
     @FXML
     private MenuItem minimizeToTray;
@@ -429,6 +435,9 @@ public class AppController implements Initializable {
         showTxHex.selectedProperty().bindBidirectional(showTxHexProperty);
         showLoadingLogProperty.set(Config.get().isShowLoadingLog());
         showLoadingLog.selectedProperty().bindBidirectional(showLoadingLogProperty);
+        showHistoricalFiatValuesProperty.set(Config.get().isShowHistoricalFiatValues());
+        showHistoricalFiatValues.selectedProperty().bindBidirectional(showHistoricalFiatValuesProperty);
+        showHistoricalFiatValues.setDisable(FiatValues.getExchangeSource() == ExchangeSource.NONE);
         preventSleepProperty.set(Config.get().isPreventSleep());
         preventSleep.selectedProperty().bindBidirectional(preventSleepProperty);
 
@@ -1041,6 +1050,12 @@ public class AppController implements Initializable {
         CheckMenuItem item = (CheckMenuItem)event.getSource();
         Config.get().setShowLoadingLog(item.isSelected());
         EventManager.get().post(new LoadingLogChangedEvent(item.isSelected()));
+    }
+
+    public void showHistoricalFiatValues(ActionEvent event) {
+        CheckMenuItem item = (CheckMenuItem)event.getSource();
+        Config.get().setShowHistoricalFiatValues(item.isSelected());
+        EventManager.get().post(new ShowHistoricalFiatValuesEvent(item.isSelected()));
     }
 
     public void showTxHex(ActionEvent event) {
@@ -3418,6 +3433,16 @@ public class AppController implements Initializable {
     @Subscribe
     public void openWalletsInNewWindowsStatusChanged(OpenWalletsNewWindowsStatusEvent event) {
         openWalletsInNewWindows.setSelected(event.isOpenWalletsInNewWindows());
+    }
+
+    @Subscribe
+    public void showHistoricalFiatValuesChanged(ShowHistoricalFiatValuesEvent event) {
+        showHistoricalFiatValues.setSelected(event.isShowFiatValues());
+    }
+
+    @Subscribe
+    public void fiatCurrencySelected(FiatCurrencySelectedEvent event) {
+        showHistoricalFiatValues.setDisable(event.getExchangeSource() == ExchangeSource.NONE);
     }
 
     @Subscribe

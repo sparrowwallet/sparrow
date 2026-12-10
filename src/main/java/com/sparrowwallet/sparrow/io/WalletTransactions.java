@@ -2,7 +2,6 @@ package com.sparrowwallet.sparrow.io;
 
 import com.csvreader.CsvWriter;
 import com.sparrowwallet.drongo.BitcoinUnit;
-import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.protocol.TransactionInput;
 import com.sparrowwallet.drongo.protocol.TransactionOutput;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
@@ -14,11 +13,13 @@ import com.sparrowwallet.sparrow.UnitFormat;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.Entry;
+import com.sparrowwallet.sparrow.wallet.FiatValues;
 import com.sparrowwallet.sparrow.wallet.TransactionEntry;
 import com.sparrowwallet.sparrow.wallet.WalletForm;
 import com.sparrowwallet.sparrow.wallet.WalletTransactionsEntry;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
@@ -31,7 +32,7 @@ public class WalletTransactions implements WalletExport {
 
     private final WalletForm walletForm;
     private final HistoricalRateCache historicalRateCache;
-    private final Supplier<CurrencyRate> currentRate;
+    private final FiatValues fiatValues;
 
     static {
         DATE_FORMAT.setTimeZone(TimeZone.getTimeZone("UTC"));
@@ -44,7 +45,7 @@ public class WalletTransactions implements WalletExport {
     WalletTransactions(WalletForm walletForm, HistoricalRateCache historicalRateCache, Supplier<CurrencyRate> currentRate) {
         this.walletForm = walletForm;
         this.historicalRateCache = historicalRateCache;
-        this.currentRate = currentRate;
+        this.fiatValues = new FiatValues(historicalRateCache, currentRate);
     }
 
     @Override
@@ -99,8 +100,9 @@ public class WalletTransactions implements WalletExport {
                 Long fee = getFee(wallet, txEntry.getBlockTransaction());
                 writer.write(fee == null ? "" : getCoinValue(bitcoinUnit, fee));
                 if(fiatCurrency != null) {
-                    Double fiatValue = getFiatValue(txEntry, exchangeSource, fiatCurrency);
-                    writer.write(fiatValue == null ? "" : getFiatValue(fiatValue));
+                    //The value is that of the rate stored for the transaction where there is one, as it is in the transactions table
+                    FiatValues.Rate rate = fiatValues.getRate(txEntry.getWallet(), txEntry.getBlockTransaction(), exchangeSource, fiatCurrency);
+                    writer.write(rate == null ? "" : getFiatValue(FiatValues.getValue(rate.rate(), txEntry.getValue(), fiatCurrency)));
                 }
                 writer.write(txEntry.getBlockTransaction().getHash().toString());
                 writer.endRecord();
@@ -144,18 +146,9 @@ public class WalletTransactions implements WalletExport {
         return BitcoinUnit.BTC.equals(bitcoinUnit) ? format.tableFormatBtcValue(value) : String.format(Locale.ENGLISH, "%d", value);
     }
 
-    private String getFiatValue(Double value) {
+    private String getFiatValue(BigDecimal value) {
         UnitFormat format = Config.get().getUnitFormat() == null ? UnitFormat.DOT : Config.get().getUnitFormat();
         return format.tableFormatCurrencyValue(value);
-    }
-
-    private Double getFiatValue(TransactionEntry txEntry, ExchangeSource exchangeSource, Currency fiatCurrency) {
-        Double dayRate = historicalRateCache.getRate(exchangeSource, fiatCurrency, txEntry.getBlockTransaction().getDate(), currentRate.get());
-        if(dayRate != null) {
-            return dayRate * txEntry.getValue() / Transaction.SATOSHIS_PER_BITCOIN;
-        }
-
-        return null;
     }
 
     @Override

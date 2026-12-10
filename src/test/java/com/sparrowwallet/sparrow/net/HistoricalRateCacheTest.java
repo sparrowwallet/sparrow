@@ -169,6 +169,35 @@ public class HistoricalRateCacheTest {
     }
 
     @Test
+    public void updateReportsWhetherTheRateOfAnyDayWasAdded() throws Exception {
+        TestClock clock = new TestClock("2026-12-09T11:00:00Z");
+        HistoricalRateCache cache = new HistoricalRateCache(ratesDir(), clock);
+
+        Assertions.assertFalse(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of()));
+        Assertions.assertFalse(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of(TODAY, 48000.0)));
+
+        clock.instant = Instant.parse("2026-12-10T11:00:00Z");
+        Assertions.assertTrue(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of(TODAY.minusDays(1), 47000.0, TODAY, 48000.0)));
+        Assertions.assertFalse(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of(TODAY.minusDays(2), 46000.0)));
+
+        //A request that returns only rates already held adds none
+        clock.instant = Instant.parse("2026-12-11T11:00:00Z");
+        Assertions.assertFalse(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of(TODAY.minusDays(1), 47999.0, TODAY, 48999.0)));
+
+        //Rates another instance has stored are added without a request
+        HistoricalRateCache other = new HistoricalRateCache(ratesDir(), clock);
+        clock.instant = Instant.parse("2026-12-12T11:00:00Z");
+        Assertions.assertTrue(other.update(ExchangeSource.COINGECKO, USD, heldDays -> Map.of(TODAY.plusDays(2), 49000.0)));
+        Assertions.assertTrue(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> {
+            throw new AssertionError("Rates requested again");
+        }));
+        Assertions.assertEquals(49000.0, cache.getDailyRate(ExchangeSource.COINGECKO, USD, TODAY.plusDays(2)));
+        Assertions.assertFalse(cache.update(ExchangeSource.COINGECKO, USD, heldDays -> {
+            throw new AssertionError("Rates requested again");
+        }));
+    }
+
+    @Test
     public void onlyDaysThatHaveEndedAreHeld() {
         TestClock clock = new TestClock("2026-12-09T11:00:00Z");
         HistoricalRateCache cache = new HistoricalRateCache(ratesDir(), clock);

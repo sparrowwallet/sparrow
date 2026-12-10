@@ -2,6 +2,7 @@ package com.sparrowwallet.sparrow;
 
 import com.sparrowwallet.drongo.protocol.Transaction;
 
+import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
@@ -69,6 +70,25 @@ public enum UnitFormat {
 
     public String tableFormatCurrencyValue(double amount) {
         return getTableCurrencyFormat().format(amount);
+    }
+
+    /**
+     * Formats a fiat amount that has already been rounded for its currency with the decimal places it has, however large it is.
+     */
+    public String formatCurrencyValue(BigDecimal amount) {
+        return formatDecimalValue(amount, "#,##0");
+    }
+
+    public String tableFormatCurrencyValue(BigDecimal amount) {
+        return formatDecimalValue(amount, "0");
+    }
+
+    private String formatDecimalValue(BigDecimal amount, String pattern) {
+        DecimalFormat decimalFormat = new DecimalFormat(pattern, getDecimalFormatSymbols());
+        decimalFormat.setMinimumFractionDigits(Math.max(amount.scale(), 0));
+        decimalFormat.setMaximumFractionDigits(Math.max(amount.scale(), 0));
+        decimalFormat.setRoundingMode(RoundingMode.HALF_UP);
+        return decimalFormat.format(amount);
     }
 
     public String formatDecimalValue(double value, int fractionDigits) {

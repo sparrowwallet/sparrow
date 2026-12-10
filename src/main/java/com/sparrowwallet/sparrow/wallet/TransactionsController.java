@@ -194,6 +194,25 @@ public class TransactionsController extends WalletFormController implements Init
     }
 
     @Subscribe
+    public void showHistoricalFiatValues(ShowHistoricalFiatValuesEvent event) {
+        transactionsTable.updateFiatValues();
+    }
+
+    @Subscribe
+    public void historicalRatesUpdated(HistoricalRatesUpdatedEvent event) {
+        transactionsTable.updateFiatValues();
+    }
+
+    @Subscribe
+    public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
+        //The rates stored for the transactions of an account or a nested wallet are those of its master wallet
+        Wallet wallet = getWalletForm().getWallet();
+        if(event.getWallet() == (wallet.isMasterWallet() ? wallet : wallet.getMasterWallet())) {
+            transactionsTable.updateFiatValues();
+        }
+    }
+
+    @Subscribe
     public void hideAmountsStatusChanged(HideAmountsStatusEvent event) {
         transactionsTable.refresh();
         balanceChart.refreshAxisLabels();
@@ -211,12 +230,15 @@ public class TransactionsController extends WalletFormController implements Init
             fiatMempoolBalance.setCurrency(null);
             fiatMempoolBalance.setBtcRate(0.0);
         }
+
+        transactionsTable.updateFiatValues();
     }
 
     @Subscribe
     public void exchangeRatesUpdated(ExchangeRatesUpdatedEvent event) {
         setFiatBalance(fiatBalance, event.getCurrencyRate(), getWalletForm().getWalletTransactionsEntry().getBalance());
         setFiatBalance(fiatMempoolBalance, event.getCurrencyRate(), getWalletForm().getWalletTransactionsEntry().getMempoolBalance());
+        transactionsTable.setCurrentRate(event.getCurrencyRate());
     }
 
     @Subscribe

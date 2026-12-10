@@ -1,15 +1,41 @@
 package com.sparrowwallet.sparrow.control;
 
 import com.sparrowwallet.drongo.wallet.TableType;
+import com.sparrowwallet.drongo.wallet.Wallet;
+import com.sparrowwallet.drongo.wallet.WalletTable;
+import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.CurrencyRate;
+import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.ShowHistoricalFiatValuesEvent;
+import com.sparrowwallet.sparrow.io.Config;
+import com.sparrowwallet.sparrow.net.ExchangeSource;
+import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import com.sparrowwallet.sparrow.wallet.Entry;
+import com.sparrowwallet.sparrow.wallet.FiatValues;
 import com.sparrowwallet.sparrow.wallet.TransactionEntry;
 import com.sparrowwallet.sparrow.wallet.WalletTransactionsEntry;
+import javafx.beans.property.IntegerProperty;
 import javafx.beans.property.ReadOnlyObjectWrapper;
+import javafx.beans.property.SimpleIntegerProperty;
+import javafx.scene.control.CheckMenuItem;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.TreeTableColumn;
 
+import java.math.BigDecimal;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.Currency;
+import java.util.List;
 
 public class TransactionsTreeTable extends CoinTreeTable {
+    //The current rate is the one last given to this table, so that the values shown are those of the rate it was last refreshed for
+    private CurrencyRate currentRate;
+    private final FiatValues fiatValues = new FiatValues(HistoricalRateCache.get(), () -> currentRate);
+    private TreeTableColumn<Entry, Entry> fiatCol;
+    private Currency fiatCurrency;
+    //The cells of the fiat value column follow this, so that a change to the rates updates them alone. Refreshing the table would end the edit of a label
+    private final IntegerProperty fiatValuesRevision = new SimpleIntegerProperty();
+
     public void initialize(WalletTransactionsEntry rootEntry) {
         getStyleClass().add("transactions-treetable");
         setUnitFormat(rootEntry.getWallet());
@@ -41,6 +67,19 @@ public class TransactionsTreeTable extends CoinTreeTable {
         amountCol.setSortable(true);
         getColumns().add(amountCol);
 
+        fiatCol = new TreeTableColumn<>();
+        //The value of a cell observes nothing, as it is requested for both entries of every comparison when the table is sorted on the column
+        fiatCol.setCellValueFactory((TreeTableColumn.CellDataFeatures<Entry, Entry> param) -> {
+            return new ReadOnlyObjectWrapper<>(param.getValue().getValue());
+        });
+        fiatCol.setCellFactory(p -> new FiatValueCell(fiatValuesRevision));
+        fiatCol.setComparator(Comparator.comparing(entry -> {
+            FiatValue fiatValue = getFiatValue(entry);
+            return fiatValue == null ? null : fiatValue.value();
+        }, Comparator.nullsFirst(Comparator.naturalOrder())));
+        fiatCol.setSortable(true);
+        getColumns().add(fiatCol);
+
         TreeTableColumn<Entry, Number> balanceCol = new TreeTableColumn<>("Balance");
         balanceCol.setCellValueFactory((TreeTableColumn.CellDataFeatures<Entry, Number> param) -> {
             return param.getValue().getValue() instanceof TransactionEntry ? ((TransactionEntry)param.getValue().getValue()).balanceProperty() : new ReadOnlyObjectWrapper<>(null);
@@ -49,10 +88,91 @@ public class TransactionsTreeTable extends CoinTreeTable {
         balanceCol.setSortable(true);
         getColumns().add(balanceCol);
 
+        ContextMenu contextMenu = new ContextMenu();
+        CheckMenuItem showFiatValueItem = new CheckMenuItem("Show Historical Fiat Values");
+        contextMenu.setOnShowing(event -> {
+            showFiatValueItem.setSelected(Config.get().isShowHistoricalFiatValues());
+            showFiatValueItem.setDisable(fiatCurrency == null);
+        });
+        showFiatValueItem.setOnAction(event -> {
+            boolean show = !Config.get().isShowHistoricalFiatValues();
+            Config.get().setShowHistoricalFiatValues(show);
+            EventManager.get().post(new ShowHistoricalFiatValuesEvent(show));
+        });
+        contextMenu.getItems().add(showFiatValueItem);
+        getColumns().forEach(col -> col.setContextMenu(contextMenu));
+
+        //A table stored before the fiat value column was added has the widths and the sort column of the other columns
+        Wallet wallet = rootEntry.getWallet();
+        WalletTable walletTable = wallet.getWalletTable(TableType.TRANSACTIONS);
+        if(walletTable != null && walletTable.getWidths() != null && walletTable.getWidths().length == getColumns().size() - 1) {
+            wallet.getWalletTables().put(TableType.TRANSACTIONS, walletTable.insertColumn(getColumns().indexOf(fiatCol), STANDARD_WIDTH));
+        }
+
         setPlaceholder(getDefaultPlaceholder(rootEntry.getWallet()));
         setEditable(true);
+        //The widths stored are those the columns had, so the fiat value column is shown or hidden first and the other columns do not then make room for it
+        fiatCol.setVisible(Config.get().isShowHistoricalFiatValues() && FiatValues.getCurrency() != null);
         setupColumnWidths();
         setupColumnSort(0, TreeTableColumn.SortType.DESCENDING);
+        setCurrentRate(AppServices.getFiatCurrencyExchangeRate());
+    }
+
+    public void setCurrentRate(CurrencyRate currentRate) {
+        this.currentRate = currentRate;
+        updateFiatValues();
+    }
+
+    /**
+     * Returns the fiat value of an entry, which is null for an entry that is not a transaction and where there is no rate for it.
+     */
+    public FiatValue getFiatValue(Entry entry) {
+        if(fiatCurrency != null && entry instanceof TransactionEntry transactionEntry) {
+            ExchangeSource exchangeSource = FiatValues.getExchangeSource();
+            FiatValues.Rate rate = fiatValues.getRate(transactionEntry.getWallet(), transactionEntry.getBlockTransaction(), exchangeSource, fiatCurrency);
+            if(rate != null) {
+                return new FiatValue(FiatValues.getValue(rate.rate(), entry.getValue(), fiatCurrency), rate, fiatCurrency, exchangeSource);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The fiat value shown for a transaction, with the rate, the currency and the exchange source it was calculated for.
+     */
+    public record FiatValue(BigDecimal value, FiatValues.Rate rate, Currency currency, ExchangeSource exchangeSource) {}
+
+    /**
+     * Shows the fiat values for the selected currency, the rates now held and whether the column is to be shown.
+     */
+    public void updateFiatValues() {
+        if(fiatCol != null) {
+            fiatCurrency = FiatValues.getCurrency();
+            fiatCol.setText(fiatCurrency == null ? "Fiat Value" : "Value (" + fiatCurrency.getCurrencyCode() + ")");
+
+            boolean show = Config.get().isShowHistoricalFiatValues() && fiatCurrency != null;
+            if(show != fiatCol.isVisible()) {
+                //The other columns make room in proportion to their widths and take it up again in the same proportion, so that each returns to the width it had
+                List<TreeTableColumn<Entry, ?>> otherCols = getColumns().stream().filter(column -> column != fiatCol).toList();
+                double otherWidths = otherCols.stream().mapToDouble(TreeTableColumn::getWidth).sum();
+                double scale = (otherWidths + (show ? -fiatCol.getWidth() : fiatCol.getWidth())) / otherWidths;
+                otherCols.forEach(column -> column.setPrefWidth(column.getWidth() * scale));
+                fiatCol.setVisible(show);
+            }
+
+            fiatValuesRevision.set(fiatValuesRevision.get() + 1);
+
+            if(fiatCol.isVisible()) {
+                //Sorting moves the rows, which would end the edit of a label as well. The order is brought up to date by the next change once the edit is over
+                if(getSortOrder().contains(fiatCol) && getEditingCell() == null) {
+                    sort();
+                }
+            } else if(getSortOrder().remove(fiatCol)) {
+                //The table is not left sorted on a column that is no longer shown
+                resetSortColumn();
+            }
+        }
     }
 
     public void updateAll(WalletTransactionsEntry rootEntry) {

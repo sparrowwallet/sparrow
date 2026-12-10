@@ -101,8 +101,8 @@ public class AppServices {
     private static final int CONNECTION_DELAY_SECS = 2;
     private static final int RATES_DELAY_SECS_DEFAULT = 2;
     private static final int RATES_DELAY_SECS_WINDOWS = 5;
-    private static final ExchangeSource DEFAULT_EXCHANGE_SOURCE = ExchangeSource.COINGECKO;
-    private static final Currency DEFAULT_FIAT_CURRENCY = Currency.getInstance("USD");
+    public static final ExchangeSource DEFAULT_EXCHANGE_SOURCE = ExchangeSource.COINGECKO;
+    public static final Currency DEFAULT_FIAT_CURRENCY = Currency.getInstance("USD");
     private static final String TOR_DEFAULT_PROXY_CIRCUIT_ID = "default";
 
     public static final List<Integer> TARGET_BLOCKS_RANGE = List.of(1, 2, 3, 4, 5, 10, 25, 50);
@@ -462,7 +462,13 @@ public class AppServices {
 
             //The daily rates are kept up to date for as long as the current rate is being retrieved, so that those a source provides for a limited period only are held from when it is selected
             if(event.getBtcRate() != null && (historicalRatesService == null || !historicalRatesService.isRunning())) {
-                historicalRatesService = new ExchangeSource.HistoricalRatesService(ratesService.getExchangeSource(), event.getCurrency());
+                ExchangeSource.HistoricalRatesService historicalRatesService = new ExchangeSource.HistoricalRatesService(ratesService.getExchangeSource(), event.getCurrency());
+                historicalRatesService.setOnSucceeded(_ -> {
+                    if(historicalRatesService.getValue()) {
+                        EventManager.get().post(new HistoricalRatesUpdatedEvent(ratesService.getExchangeSource(), event.getCurrency()));
+                    }
+                });
+                this.historicalRatesService = historicalRatesService;
                 historicalRatesService.start();
             }
         });
