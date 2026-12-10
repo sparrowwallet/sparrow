@@ -1,5 +1,7 @@
 package com.sparrowwallet.sparrow.control;
 
+import com.sparrowwallet.drongo.wallet.BlockTransaction;
+import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.TableType;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletTable;
@@ -7,6 +9,7 @@ import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.ShowHistoricalFiatValuesEvent;
+import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.HistoricalRateCache;
@@ -17,6 +20,7 @@ import com.sparrowwallet.sparrow.wallet.WalletTransactionsEntry;
 import javafx.beans.property.IntegerProperty;
 import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.SimpleIntegerProperty;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckMenuItem;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.TreeTableColumn;
@@ -26,6 +30,8 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Currency;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 public class TransactionsTreeTable extends CoinTreeTable {
     //The current rate is the one last given to this table, so that the values shown are those of the rate it was last refreshed for
@@ -124,6 +130,13 @@ public class TransactionsTreeTable extends CoinTreeTable {
     }
 
     /**
+     * Returns the currency the fiat values of the table are shown in, or null where they are not shown.
+     */
+    public Currency getFiatCurrency() {
+        return fiatCurrency;
+    }
+
+    /**
      * Returns the fiat value of an entry, which is null for an entry that is not a transaction and where there is no rate for it.
      */
     public FiatValue getFiatValue(Entry entry) {
@@ -136,6 +149,43 @@ public class TransactionsTreeTable extends CoinTreeTable {
         }
 
         return null;
+    }
+
+    /**
+     * Applies the fiat value entered for a transaction, which is stored as the rate it implies. No value removes the rate stored for the transaction.
+     *
+     * @param shownValue the fiat value shown for the transaction when the value was entered, or null where none was
+     */
+    public void setFiatValue(TransactionEntry entry, String text, BigDecimal shownValue) {
+        if(fiatCurrency != null) {
+            Wallet wallet = entry.getWallet();
+            BlockTransaction blockTransaction = entry.getBlockTransaction();
+            ExchangeSource exchangeSource = FiatValues.getExchangeSource();
+            Currency currency = fiatCurrency;
+
+            try {
+                BigDecimal value = text.isBlank() ? null : getUnitFormat().parseCurrencyValue(text, FiatValues.getFractionDigits(currency));
+                FiatRate storedRate = wallet.getFiatRate(blockTransaction.getHash(), currency);
+                //A rate that was not entered here cannot be had again where the exchange source has no rate for the transaction
+                if(value == null && storedRate != null && storedRate.source() != FiatRate.Source.USER && fiatValues.getSourceRate(blockTransaction, exchangeSource, currency) == null) {
+                    Optional<ButtonType> optType = AppServices.showWarningDialog("Remove fiat value?", "The " + currency.getCurrencyCode() + " value of this transaction is from " +
+                            (storedRate.source() == FiatRate.Source.IMPORTED ? "imported labels" : "the rate when it was first seen") + ", and " +
+                            exchangeSource.getName() + " has no rate for its date. Once removed, the transaction will have no " + currency.getCurrencyCode() + " value.", ButtonType.CANCEL, ButtonType.OK);
+                    if(optType.isEmpty() || optType.get() != ButtonType.OK) {
+                        return;
+                    }
+                }
+
+                Map<FiatRate.Key, FiatRate> changedRates = fiatValues.setValue(wallet, blockTransaction, entry.getValue(), value, shownValue, exchangeSource, currency);
+                if(!changedRates.isEmpty()) {
+                    EventManager.get().post(new WalletFiatRatesChangedEvent(wallet, changedRates));
+                }
+            } catch(NumberFormatException e) {
+                AppServices.showErrorDialog("Invalid fiat value", "\"" + text + "\" is not an amount in " + currency.getCurrencyCode() + ".");
+            } catch(IllegalArgumentException e) {
+                AppServices.showErrorDialog("Invalid fiat value", "This value is too large or too small for the amount of the transaction to give a rate that can be stored.");
+            }
+        }
     }
 
     /**

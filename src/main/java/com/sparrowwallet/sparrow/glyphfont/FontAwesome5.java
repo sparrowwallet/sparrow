@@ -59,6 +59,7 @@ public class FontAwesome5 extends GlyphFont {
         MAGNIFYING_GLASS_MINUS('\uf010'),
         MICROCHIP('\uf2db'),
         MINUS_CIRCLE('\uf056'),
+        PEN('\uf304'),
         PEN_FANCY('\uf5ac'),
         PLUS('\uf067'),
         PLAY_CIRCLE('\uf144'),

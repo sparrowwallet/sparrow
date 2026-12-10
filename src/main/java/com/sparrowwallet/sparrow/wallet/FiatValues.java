@@ -12,7 +12,10 @@ import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.Currency;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -60,10 +63,13 @@ public class FiatValues {
      */
     public Rate getRate(Wallet wallet, BlockTransaction blockTransaction, ExchangeSource exchangeSource, Currency currency) {
         FiatRate fiatRate = wallet.getFiatRate(blockTransaction.getHash(), currency);
-        if(fiatRate != null) {
-            return new Rate(fiatRate.rate(), fiatRate.source(), null);
-        }
+        return fiatRate != null ? new Rate(fiatRate.rate(), fiatRate.source(), null) : getSourceRate(blockTransaction, exchangeSource, currency);
+    }
 
+    /**
+     * Returns the price of one bitcoin the exchange source has for a transaction, whatever rate is stored for it, or null where the source has none.
+     */
+    public Rate getSourceRate(BlockTransaction blockTransaction, ExchangeSource exchangeSource, Currency currency) {
         //The day is determined once, so that the rate returned is that of the day it is returned with
         LocalDate day = historicalRateCache.getEndedDay(blockTransaction.getDate());
         Double rate;
@@ -79,6 +85,38 @@ public class FiatValues {
     }
 
     /**
+     * Applies the fiat value entered for a transaction of the given net amount, storing the rate it implies as one set by the user. The sign of the value is ignored.
+     * No value (null) removes the rate stored for the transaction, whatever its source, and so does the value at the rate of the exchange source.
+     * A value left as it was shown when it was entered changes nothing, whatever the rates have become since, so that no rate is stored or removed where nothing was entered.
+     *
+     * @param shownValue the fiat value shown for the transaction when the value was entered, or null where none was
+     * @return the rates changed, keyed by transaction and currency with a null rate for one removed, which is empty where nothing changed
+     * @throws IllegalArgumentException if no rate that can be stored follows from the value and the amount
+     */
+    public Map<FiatRate.Key, FiatRate> setValue(Wallet wallet, BlockTransaction blockTransaction, long amount, BigDecimal value, BigDecimal shownValue, ExchangeSource exchangeSource, Currency currency) {
+        FiatRate.Key key = new FiatRate.Key(blockTransaction.getHash(), currency);
+        FiatRate storedRate = wallet.getFiatRate(key.txid(), currency);
+        FiatRate fiatRate = null;
+        if(value != null) {
+            if(shownValue != null && value.abs().compareTo(shownValue.abs()) == 0) {
+                return Map.of();
+            }
+
+            Rate sourceRate = getSourceRate(blockTransaction, exchangeSource, currency);
+            if(sourceRate == null || getValue(sourceRate.rate(), amount, currency).abs().compareTo(value.abs()) != 0) {
+                fiatRate = FiatRate.fromValue(value, amount, FiatRate.Source.USER);
+            }
+        }
+
+        if(Objects.equals(fiatRate, storedRate)) {
+            return Map.of();
+        }
+
+        wallet.setFiatRate(key.txid(), currency, fiatRate);
+        return Collections.singletonMap(key, fiatRate);
+    }
+
+    /**
      * Returns the fiat value of an amount in satoshis at the given rate, with the sign of the amount, rounded to the number of decimal places the currency is written with.
      */
     public static BigDecimal getValue(BigDecimal rate, long amount, Currency currency) {
@@ -86,9 +124,15 @@ public class FiatValues {
     }
 
     public static BigDecimal round(BigDecimal value, Currency currency) {
+        return value.setScale(getFractionDigits(currency), RoundingMode.HALF_UP);
+    }
+
+    /**
+     * Returns the number of decimal places a fiat value in the currency is shown and entered with.
+     */
+    public static int getFractionDigits(Currency currency) {
         //A currency that is not money, such as a precious metal, has no number of decimal places of its own
-        int fractionDigits = currency.getDefaultFractionDigits() < 0 ? DEFAULT_FRACTION_DIGITS : currency.getDefaultFractionDigits();
-        return value.setScale(fractionDigits, RoundingMode.HALF_UP);
+        return currency.getDefaultFractionDigits() < 0 ? DEFAULT_FRACTION_DIGITS : currency.getDefaultFractionDigits();
     }
 
     /**

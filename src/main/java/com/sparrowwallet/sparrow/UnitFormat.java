@@ -7,6 +7,8 @@ import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public enum UnitFormat {
     DOT('.', ','),
@@ -89,6 +91,36 @@ public enum UnitFormat {
         decimalFormat.setMaximumFractionDigits(Math.max(amount.scale(), 0));
         decimalFormat.setRoundingMode(RoundingMode.HALF_UP);
         return decimalFormat.format(amount);
+    }
+
+    /**
+     * Reads a fiat amount entered with the separators of this format and at most the given number of decimal places.
+     * Digits may be grouped with the grouping separator, but only all of them in threes, so that the decimal separator of another format is not read as one.
+     *
+     * @throws NumberFormatException if the text is not such an amount
+     */
+    public BigDecimal parseCurrencyValue(String text, int fractionDigits) {
+        String grouping = Pattern.quote(getGroupingSeparator());
+        String integer = "(\\d*|\\d{1,3}(?:" + grouping + "\\d{3})+)";
+        String fraction = "(?:" + Pattern.quote(getDecimalSeparator()) + "(\\d{0," + fractionDigits + "}))?";
+        Matcher matcher = Pattern.compile("(-?)" + integer + fraction).matcher(normaliseGroupingSeparators(text == null ? "" : text.strip()));
+        //A sign or a decimal separator on its own is not an amount
+        if(!matcher.matches() || (matcher.group(2).isEmpty() && (matcher.group(3) == null || matcher.group(3).isEmpty()))) {
+            throw new NumberFormatException("Not an amount: " + text);
+        }
+
+        String digits = matcher.group(2).isEmpty() ? "0" : matcher.group(2).replace(getGroupingSeparator(), "");
+        String decimals = matcher.group(3) == null || matcher.group(3).isEmpty() ? "" : "." + matcher.group(3);
+        return new BigDecimal(matcher.group(1) + digits + decimals);
+    }
+
+    /**
+     * Returns whether the text is, or is the start of, a fiat amount entered with the separators of this format and at most the given number of decimal places.
+     */
+    public boolean isCurrencyValueEntry(String text, int fractionDigits) {
+        String integer = "[\\d" + Pattern.quote(getGroupingSeparator()) + "]*";
+        String fraction = "(" + Pattern.quote(getDecimalSeparator()) + "\\d{0," + fractionDigits + "})?";
+        return Pattern.matches("-?" + integer + fraction, normaliseGroupingSeparators(text));
     }
 
     public String formatDecimalValue(double value, int fractionDigits) {

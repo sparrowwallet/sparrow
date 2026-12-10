@@ -98,7 +98,11 @@
 }
 
 .coin-cell.edited-rate {
-    -fx-font-style: italic;
+    -fx-graphic-text-gap: 6;
+}
+
+.coin-cell.edited-rate > .glyph-font {
+    -fx-opacity: 0.6;
 }
 
 .tree-table-view:focused > .virtual-flow > .clipped-container > .sheet > .tree-table-row-cell:filled:selected .coin-cell.negative-amount {
