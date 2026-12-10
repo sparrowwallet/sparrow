@@ -7,6 +7,7 @@ import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.WalletTabData;
 import com.sparrowwallet.sparrow.control.WalletIcon;
@@ -31,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -345,6 +347,13 @@ public class WalletForm {
 
         if(scannedBlockHeight != null) {
             currentWallet.setStoredBlockHeight(scannedBlockHeight);
+        }
+
+        //The fiat rate at the time a transaction was made is the current rate when it is first seen, which the exchange source is not asked for later
+        CurrencyRate currentRate = AppServices.getFiatCurrencyExchangeRate();
+        Map<FiatRate.Key, FiatRate> recordedRates = FiatValues.recordRates(currentWallet, previousWallet, currentRate, FiatValues.getCurrency(), Instant.now());
+        if(!recordedRates.isEmpty()) {
+            Platform.runLater(() -> EventManager.get().post(new WalletFiatRatesChangedEvent(currentWallet, recordedRates)));
         }
 
         return notifyIfChanged(scannedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);

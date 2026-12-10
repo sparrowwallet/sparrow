@@ -4,6 +4,7 @@ import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Wallet;
+import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.TestHome;
 import com.sparrowwallet.sparrow.io.Config;
@@ -20,14 +21,18 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Currency;
 import java.util.Date;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 public class FiatValuesTest {
     private static final Currency USD = Currency.getInstance("USD");
@@ -332,6 +337,154 @@ public class FiatValuesTest {
         Assertions.assertThrows(IllegalArgumentException.class, () -> fiatValues.setValue(wallet, transaction, 1L, new BigDecimal("9".repeat(60)), null, ExchangeSource.COINGECKO, USD));
         Assertions.assertThrows(IllegalArgumentException.class, () -> fiatValues.setValue(wallet, transaction, Long.MAX_VALUE, new BigDecimal("0.01"), null, ExchangeSource.COINGECKO, USD));
         Assertions.assertEquals(Map.of(new FiatRate.Key(TXID, USD), storedRate), wallet.getFiatRates());
+    }
+
+    private static BlockTransaction transaction(int id, int height, String date) {
+        return new BlockTransaction(Sha256Hash.of(new byte[] {(byte)id}), height, date == null ? null : Date.from(Instant.parse(date)), null, null);
+    }
+
+    private static Wallet wallet(BlockTransaction... blockTransactions) {
+        Wallet wallet = new Wallet("wallet");
+        wallet.updateTransactions(Arrays.stream(blockTransactions).collect(Collectors.toMap(BlockTransaction::getHash, Function.identity())));
+        return wallet;
+    }
+
+    @Test
+    public void currentRateIsRecordedForATransactionFirstSeenUnconfirmed() throws Exception {
+        Instant now = CLOCK.instant();
+        CurrencyRate currentRate = new CurrencyRate(USD, 48000.25, now.minusSeconds(60));
+        BlockTransaction unconfirmed = transaction(1, 0, null);
+        BlockTransaction unconfirmedParent = transaction(2, -1, null);
+        BlockTransaction confirmedToday = transaction(3, 850000, "2026-12-09T10:30:00Z");
+        BlockTransaction confirmedEarlier = transaction(4, 849000, "2026-12-08T12:00:00Z");
+        Wallet previousWallet = wallet(confirmedEarlier);
+        Wallet wallet = wallet(unconfirmed, unconfirmedParent, confirmedToday, confirmedEarlier);
+
+        FiatRate recordedRate = new FiatRate(new BigDecimal("48000.25"), FiatRate.Source.RECORDED);
+        FiatRate.Key parentKey = new FiatRate.Key(unconfirmedParent.getHash(), USD);
+        Map<FiatRate.Key, FiatRate> expectedRates = Map.of(new FiatRate.Key(unconfirmed.getHash(), USD), recordedRate, parentKey, recordedRate);
+        Map<FiatRate.Key, FiatRate> recordedRates = FiatValues.recordRates(wallet, previousWallet, currentRate, USD, now);
+        Assertions.assertEquals(expectedRates, recordedRates);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> recordedRates.put(new FiatRate.Key(TXID, USD), recordedRate));
+
+        //A transaction first seen confirmed has no rate recorded, though it was confirmed today
+        Assertions.assertEquals(expectedRates, wallet.getFiatRates());
+
+        //The rate is that of the transaction once it has confirmed and on later days, whatever the current and daily rates then are
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> new CurrencyRate(USD, 51000.0));
+        FiatValues.Rate rate = new FiatValues.Rate(new BigDecimal("48000.25000000"), FiatRate.Source.RECORDED, null);
+        Assertions.assertEquals(rate, fiatValues.getRate(wallet, unconfirmed, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(rate, fiatValues.getRate(wallet, transaction(1, 850001, "2026-12-09T10:45:00Z"), ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(rate, fiatValues.getRate(wallet, transaction(1, 849500, "2026-12-08T10:45:00Z"), ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(new FiatValues.Rate(new BigDecimal("51000.0"), null, null), fiatValues.getRate(wallet, confirmedToday, ExchangeSource.COINGECKO, USD));
+
+        //It is recorded in the currency selected alone
+        Assertions.assertNull(wallet.getFiatRate(unconfirmed.getHash(), EUR));
+    }
+
+    @Test
+    public void rateIsRecordedOnceForATransactionAndReplacesNoRateStoredForIt() {
+        Instant now = CLOCK.instant();
+        BlockTransaction unconfirmed = transaction(1, 0, null);
+        BlockTransaction arrived = transaction(2, 0, null);
+        FiatRate.Key key = new FiatRate.Key(arrived.getHash(), USD);
+
+        //A transaction the wallet already had is not first seen now, whether or not a rate was recorded for it then
+        Wallet previousWallet = wallet(unconfirmed);
+        Wallet wallet = wallet(unconfirmed, arrived);
+        FiatRate firstRate = new FiatRate(new BigDecimal("48000.25"), FiatRate.Source.RECORDED);
+        Assertions.assertEquals(Map.of(key, firstRate), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, 48000.25, now), USD, now));
+        Assertions.assertEquals(Map.of(key, firstRate), wallet.getFiatRates());
+
+        //The first rate recorded is kept where the transaction is seen again, as when it leaves the mempool and returns
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, wallet(unconfirmed), new CurrencyRate(USD, 49000.0, now), USD, now));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, wallet, new CurrencyRate(USD, 49000.0, now), USD, now));
+        Assertions.assertEquals(Map.of(key, firstRate), wallet.getFiatRates());
+
+        //A rate stored for the transaction from any source is kept, and one stored in another currency is not a rate in the one selected
+        for(FiatRate.Source source : FiatRate.Source.values()) {
+            Wallet storedWallet = wallet(arrived);
+            FiatRate storedRate = new FiatRate(new BigDecimal("95000.12"), source);
+            storedWallet.setFiatRate(arrived.getHash(), USD, storedRate);
+            Assertions.assertEquals(Map.of(), FiatValues.recordRates(storedWallet, new Wallet("wallet"), new CurrencyRate(USD, 49000.0, now), USD, now));
+            Assertions.assertEquals(storedRate, storedWallet.getFiatRate(arrived.getHash(), USD));
+
+            FiatRate euroRate = new FiatRate(new BigDecimal("45000"), FiatRate.Source.RECORDED);
+            Map<FiatRate.Key, FiatRate> euroRates = FiatValues.recordRates(storedWallet, new Wallet("wallet"), new CurrencyRate(EUR, 45000.0, now), EUR, now);
+            Assertions.assertEquals(Map.of(new FiatRate.Key(arrived.getHash(), EUR), euroRate), euroRates);
+            Assertions.assertEquals(storedRate, storedWallet.getFiatRate(arrived.getHash(), USD));
+        }
+    }
+
+    @Test
+    public void rateIsNotRecordedWithoutACurrentRateInTheCurrencyThatWasRetrievedRecently() {
+        Instant now = CLOCK.instant();
+        Wallet previousWallet = new Wallet("wallet");
+        Duration maxAge = Duration.ofSeconds(2L * AppServices.RATES_PERIOD_SECS);
+
+        //No currency is selected where there is no exchange source
+        Wallet wallet = wallet(transaction(1, 0, null));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, 48000.25, now), null, now));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, null, USD, now));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(EUR, 45000.0, now), USD, now));
+        for(Double rate : new Double[] {null, 0.0, -48000.25, Double.NaN, Double.POSITIVE_INFINITY, 1e30, 1e-12}) {
+            Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, rate, now), USD, now), String.valueOf(rate));
+        }
+
+        //A rate that has not been replaced for two periods of the rates service is no longer the current rate, as when the source cannot be reached or Sparrow has gone offline
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, 48000.25, now.minus(maxAge).minusSeconds(1)), USD, now));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, 48000.25, now.minus(Duration.ofDays(1))), USD, now));
+        Assertions.assertEquals(Map.of(), wallet.getFiatRates());
+
+        Assertions.assertEquals(1, FiatValues.recordRates(wallet, previousWallet, new CurrencyRate(USD, 48000.25, now.minus(maxAge)), USD, now).size());
+        Assertions.assertEquals(1, FiatValues.recordRates(wallet(transaction(1, 0, null)), previousWallet, new CurrencyRate(USD, 48000.25, now.plusSeconds(30)), USD, now).size());
+    }
+
+    @Test
+    public void rateRecordedForAnAccountOrNestedWalletIsStoredInTheMasterWalletForBothSidesOfATransfer() throws Exception {
+        Instant now = CLOCK.instant();
+        BlockTransaction transfer = transaction(1, 0, null);
+        FiatRate.Key key = new FiatRate.Key(transfer.getHash(), USD);
+        Wallet master = wallet(transfer);
+        master.setName("master");
+        Wallet account = wallet(transfer);
+        account.setMasterWallet(master);
+        Wallet nested = wallet(transaction(2, 0, null));
+        nested.setMasterWallet(master);
+
+        //The account sees the transfer first, and the master a little later at another rate
+        FiatRate recordedRate = new FiatRate(new BigDecimal("48000.25"), FiatRate.Source.RECORDED);
+        Assertions.assertEquals(Map.of(key, recordedRate), FiatValues.recordRates(account, new Wallet("account"), new CurrencyRate(USD, 48000.25, now), USD, now));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(master, new Wallet("master"), new CurrencyRate(USD, 48100.0, now), USD, now));
+        Assertions.assertEquals(Map.of(key, recordedRate), master.getFiatRates());
+
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> new CurrencyRate(USD, 48100.0));
+        FiatValues.Rate rate = new FiatValues.Rate(new BigDecimal("48000.25000000"), FiatRate.Source.RECORDED, null);
+        Assertions.assertEquals(rate, fiatValues.getRate(master, transfer, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(rate, fiatValues.getRate(account, transfer, ExchangeSource.COINGECKO, USD));
+
+        Assertions.assertEquals(1, FiatValues.recordRates(nested, new Wallet("nested"), new CurrencyRate(USD, 48100.0, now), USD, now).size());
+        Assertions.assertEquals(2, master.getFiatRates().size());
+    }
+
+    @Test
+    public void recordedRateIsReplacedByAnEnteredValueAndRemovedByNoValue() throws Exception {
+        Instant now = CLOCK.instant();
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> new CurrencyRate(USD, 48100.0));
+        BlockTransaction unconfirmed = transaction(1, 0, null);
+        FiatRate.Key key = new FiatRate.Key(unconfirmed.getHash(), USD);
+        Wallet wallet = wallet(unconfirmed);
+        FiatValues.recordRates(wallet, new Wallet("wallet"), new CurrencyRate(USD, 48000.25, now), USD, now);
+
+        FiatRate enteredRate = new FiatRate(new BigDecimal("50000"), FiatRate.Source.USER);
+        BigDecimal shownValue = new BigDecimal("-144.00");
+        Assertions.assertEquals(Map.of(key, enteredRate), fiatValues.setValue(wallet, unconfirmed, -300_000L, new BigDecimal("150"), shownValue, ExchangeSource.COINGECKO, USD));
+
+        //Once removed the transaction is at the current rate, and is not first seen again
+        shownValue = new BigDecimal("-150.00");
+        Assertions.assertEquals(Collections.singletonMap(key, null), fiatValues.setValue(wallet, unconfirmed, -300_000L, null, shownValue, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(new FiatValues.Rate(new BigDecimal("48100.0"), null, null), fiatValues.getRate(wallet, unconfirmed, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(Map.of(), FiatValues.recordRates(wallet, wallet(unconfirmed), new CurrencyRate(USD, 48200.0, now), USD, now));
     }
 
     @Test

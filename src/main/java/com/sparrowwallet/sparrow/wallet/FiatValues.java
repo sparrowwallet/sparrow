@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.wallet;
 
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Wallet;
@@ -11,9 +12,12 @@ import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Currency;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -26,6 +30,8 @@ import java.util.function.Supplier;
  */
 public class FiatValues {
     private static final int DEFAULT_FRACTION_DIGITS = 2;
+    //A rate that has not been replaced for two periods of the rates service is not recorded as the rate at the time, as the service has stopped or is failing
+    private static final Duration MAX_CURRENT_RATE_AGE = Duration.ofSeconds(2L * AppServices.RATES_PERIOD_SECS);
 
     private final HistoricalRateCache historicalRateCache;
     private final Supplier<CurrencyRate> currentRate;
@@ -82,6 +88,36 @@ public class FiatValues {
         }
 
         return HistoricalRateCache.isValidRate(rate) ? new Rate(BigDecimal.valueOf(rate), null, day) : null;
+    }
+
+    /**
+     * Stores the current rate for each transaction the wallet has first seen while it is unconfirmed, which is the rate at about the time it was made.
+     * A transaction first seen once confirmed has none stored, as the current rate is not that of its time. No rate already stored for a transaction is replaced,
+     * and none is stored where there is no current rate in the currency, or it was last retrieved too long ago to be the current rate.
+     *
+     * @param previousWallet the wallet as it was before the transactions now first seen were added to it
+     * @param currency the currency fiat values are shown in, or null where they are not shown
+     * @return the rates stored, keyed by transaction and currency, which is empty where none were
+     */
+    public static Map<FiatRate.Key, FiatRate> recordRates(Wallet wallet, Wallet previousWallet, CurrencyRate currentRate, Currency currency, Instant now) {
+        Map<FiatRate.Key, FiatRate> recordedRates = new HashMap<>();
+        if(currency != null && currentRate != null && currency.equals(currentRate.getCurrency()) && HistoricalRateCache.isValidRate(currentRate.getBtcRate())
+                && !currentRate.getFetched().isBefore(now.minus(MAX_CURRENT_RATE_AGE))) {
+            try {
+                FiatRate fiatRate = new FiatRate(BigDecimal.valueOf(currentRate.getBtcRate()), FiatRate.Source.RECORDED);
+                for(BlockTransaction blockTransaction : wallet.getTransactions().values()) {
+                    Sha256Hash txid = blockTransaction.getHash();
+                    if(blockTransaction.getHeight() <= 0 && !previousWallet.getTransactions().containsKey(txid) && wallet.getFiatRate(txid, currency) == null) {
+                        wallet.setFiatRate(txid, currency, fiatRate);
+                        recordedRates.put(new FiatRate.Key(txid, currency), fiatRate);
+                    }
+                }
+            } catch(IllegalArgumentException e) {
+                //A current rate too small to be told apart from zero at the scale rates are stored at is not the rate of a transaction
+            }
+        }
+
+        return Collections.unmodifiableMap(recordedRates);
     }
 
     /**

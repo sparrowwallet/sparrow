@@ -262,6 +262,14 @@ public class WalletLabelsTest {
             Assertions.assertTrue(lines.getFirst().contains("Value (JPY)"), lines.getFirst());
             fundingLine = lines.stream().filter(line -> line.endsWith(fundingTxid)).findFirst().orElseThrow();
             Assertions.assertTrue(fundingLine.endsWith(",16201," + fundingTxid), fundingLine);
+
+            //The rate recorded when a transaction was first seen is the rate of the transaction, not the rate of the day it went on to confirm
+            testWallet.wallet.setFiatRate(testWallet.spendingBlkTx.getHash(), jpy, new FiatRate(new BigDecimal("5600000"), FiatRate.Source.RECORDED));
+            outputStream = new ByteArrayOutputStream();
+            new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
+            spendingLine = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> line.endsWith(spendingTxid)).findFirst().orElseThrow();
+            BigDecimal recordedValue = new BigDecimal("5600000").multiply(BigDecimal.valueOf(spendingSats)).movePointLeft(8).setScale(0, RoundingMode.HALF_UP);
+            Assertions.assertTrue(spendingLine.endsWith("," + recordedValue.toPlainString() + "," + spendingTxid), spendingLine);
         } finally {
             AppServices.onlineProperty().set(false);
             Config.get().setFiatCurrency(null);
