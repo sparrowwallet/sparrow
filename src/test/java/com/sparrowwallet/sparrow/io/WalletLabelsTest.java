@@ -687,6 +687,34 @@ public class WalletLabelsTest {
         Assertions.assertEquals("{\"USD\":50.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
     }
 
+    /**
+     * An output paid to another is valued at the rate of its transaction, as the transaction's inputs and outputs of the wallet are. Its label and the rate of its transaction
+     * are both kept by the master wallet, and its fiat value in a file is not taken as a rate.
+     */
+    @Test
+    public void outputPaidToAnotherIsValuedAtTheRateOfItsTransaction() throws Exception {
+        Wallet wallet = createNestedSpendWallet("nested-external-rates.json");
+        Sha256Hash spendingTxid = wallet.getChildWallets().getFirst().getTransactions().values().stream()
+                .filter(blkTx -> wallet.isWalletTxo(blkTx.getTransaction().getInputs().getFirst())).findFirst().orElseThrow().getHash();
+
+        String jsonl = String.join("\n",
+                "{\"type\":\"tx\",\"ref\":\"" + spendingTxid + "\",\"rate\":{\"USD\":50000.25}}",
+                "{\"type\":\"output\",\"ref\":\"" + spendingTxid + ":0\",\"label\":\"Supplier\",\"value\":90000,\"fmv\":{\"EUR\":99.99,\"USD\":12.34}}");
+        File ratesDir = Files.createTempDirectory(tempHome, "rates").toFile();
+        WalletLabels walletLabels = new WalletLabels(List.of(nestedSpendWalletForm), new HistoricalRateCache(ratesDir, Clock.systemUTC()), () -> null);
+        walletLabels.importWallet(new ByteArrayInputStream(jsonl.getBytes(StandardCharsets.UTF_8)), null);
+        Assertions.assertEquals(Map.of(new HashIndex(spendingTxid, 0), "Supplier"), wallet.getExternalOutputLabels());
+        Assertions.assertEquals(Map.of(new FiatRate.Key(spendingTxid, Currency.getInstance("USD")), new FiatRate(new BigDecimal("50000.25"), FiatRate.Source.IMPORTED)),
+                wallet.getFiatRates());
+
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        walletLabels.exportWallet(wallet, outputStream, null);
+        Map<String, JsonObject> labels = parseLabels(outputStream);
+        Assertions.assertEquals("Supplier", labels.get("output:" + spendingTxid + ":0").get("label").getAsString());
+        Assertions.assertEquals("{\"USD\":45.00}", labels.get("output:" + spendingTxid + ":0").get("fmv").toString());
+        Assertions.assertEquals("{\"USD\":50.00}", labels.get("input:" + spendingTxid + ":0").get("fmv").toString());
+    }
+
     @Test
     public void testImport() throws Exception {
         TestWallet testWallet = createTestWallet();
