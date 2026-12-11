@@ -17,6 +17,9 @@ import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.SparrowWallet;
 import com.sparrowwallet.sparrow.control.BitBoxPairingDialog;
 import com.sparrowwallet.sparrow.control.TextfieldDialog;
+import com.sparrowwallet.tern.http.client.HttpClientService;
+import com.sparrowwallet.tern.http.client.HttpUsage;
+import com.sparrowwallet.tern.http.client.JettyHttpClient;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.MapChangeListener;
@@ -277,7 +280,15 @@ public class Hwi {
     }
 
     private Lark getLark(String passphrase, OutputDescriptor walletDescriptor, String walletName, byte[] walletRegistration) {
-        Lark lark = new Lark(AppServices.getHttpClientService());
+        //Device requests, such as to the Jade pin server, must also wait for internal Tor
+        HttpClientService httpClientService = AppServices.isWaitingForTor() ? new HttpClientService() {
+            @Override
+            public JettyHttpClient getHttpClient(HttpUsage httpUsage) {
+                throw new IllegalStateException("Tor is not yet running. Try again once Sparrow is connected.");
+            }
+        } : AppServices.getHttpClientService();
+
+        Lark lark = new Lark(httpClientService);
         lark.setBitBoxNoiseConfig(new BitBoxFxNoiseConfig());
         lark.setTrezorNoiseConfig(new TrezorFxNoiseConfig());
         if(passphrase != null) {
