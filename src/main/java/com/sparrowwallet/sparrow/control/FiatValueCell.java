@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.control;
 
+import com.sparrowwallet.drongo.BitcoinUnit;
 import com.sparrowwallet.drongo.OsType;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.sparrow.UnitFormat;
@@ -26,6 +27,7 @@ import javafx.scene.input.KeyEvent;
 import org.controlsfx.glyphfont.Glyph;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Currency;
 
 /**
@@ -209,7 +211,9 @@ public class FiatValueCell extends TreeTableCell<Entry, Entry> {
 
                 setText(format.formatCurrencyValue(fiatValue.value()));
                 String roundedRate = format.formatCurrencyValue(FiatValues.round(rate.rate(), currency));
-                tooltip.setText("1 BTC = " + currency.getSymbol() + " " + roundedRate + "\n" + getRateDescription(fiatValue));
+                FiatValues.Disposal disposal = transactionsTable.getDisposal(entry);
+                tooltip.setText("1 BTC = " + currency.getSymbol() + " " + roundedRate + "\n" + getRateDescription(fiatValue) +
+                        (disposal == null ? "" : "\n" + getDisposalDescription(disposal, entry, transactionsTable, currency)));
                 setTooltip(tooltip);
                 setContextMenu(contextMenu);
 
@@ -239,6 +243,24 @@ public class FiatValueCell extends TreeTableCell<Entry, Entry> {
         }
 
         return "Current rate from " + fiatValue.exchangeSource().getName();
+    }
+
+    private static String getDisposalDescription(FiatValues.Disposal disposal, Entry entry, TransactionsTreeTable transactionsTable, Currency currency) {
+        UnitFormat format = transactionsTable.getUnitFormat();
+        String description = "Cost basis: ";
+        //A transaction can move more out of the account than leaves the wallet, as a transfer to another account of it does
+        if(disposal.amount().compareTo(BigDecimal.valueOf(-entry.getValue())) != 0) {
+            long amount = disposal.amount().setScale(0, RoundingMode.HALF_UP).longValueExact();
+            description = "Cost basis of the " + (BitcoinUnit.BTC.equals(transactionsTable.getBitcoinUnit()) ? format.formatBtcValue(amount) + " " + BitcoinUnit.BTC.getLabel() :
+                    format.formatSatsValue(amount) + " " + BitcoinUnit.SATOSHIS.getLabel()) + " that left the wallet: ";
+        }
+
+        description += currency.getSymbol() + " " + format.formatCurrencyValue(disposal.costBasis());
+        if(disposal.gain() != null) {
+            description += "\n" + (disposal.gain().signum() < 0 ? "Loss: " : "Gain: ") + currency.getSymbol() + " " + format.formatCurrencyValue(disposal.gain().abs());
+        }
+
+        return description;
     }
 
     private void copy(String text) {

@@ -219,6 +219,52 @@ public class FiatValues {
      * A transaction has no acquisition rate where a rate it depends on is not known, and nor then does any transaction that spends the coins it gave the wallet.
      */
     public Map<Sha256Hash, AcquisitionRate> getAcquisitionRates(Wallet wallet, ExchangeSource exchangeSource, Currency currency) {
+        return getAcquisitionRates(getWalletCoins(wallet), exchangeSource, currency);
+    }
+
+    /**
+     * Returns what left the wallet file in the transactions that spent coins of the account the given wallet is of, keyed by txid, with its cost basis and the gain made on it.
+     *
+     * The coins a transaction spends are one pool, of which the part not returned to the wallet left it at the average rate the pool was acquired at. The fee is part
+     * of what left. A transaction that returns to the wallet all it spent of the wallet's, or more, has none. Nor has one for which that average rate is not known.
+     * A transfer between the accounts of the wallet file then has a gain on its fee alone. Where coins of more than one account are spent in a transaction,
+     * what left is shared between the accounts in proportion to the amounts they spent, so that it is counted once across them.
+     */
+    public Map<Sha256Hash, Disposal> getDisposals(Wallet wallet, ExchangeSource exchangeSource, Currency currency) {
+        WalletCoins walletCoins = getWalletCoins(wallet);
+        Map<Sha256Hash, AcquisitionRate> acquisitionRates = getAcquisitionRates(walletCoins, exchangeSource, currency);
+        Set<HashIndex> accountTxos = new HashSet<>();
+        wallet.resolveMasterWallet().getWalletTxos().keySet().forEach(txo -> accountTxos.add(new HashIndex(txo.getHash(), txo.getIndex())));
+
+        Map<Sha256Hash, Disposal> disposals = new HashMap<>();
+        for(Map.Entry<Sha256Hash, List<BlockTransactionHashIndex>> spentEntry : walletCoins.spentTxos().entrySet()) {
+            Sha256Hash txid = spentEntry.getKey();
+            List<BlockTransactionHashIndex> spent = spentEntry.getValue();
+            long spentAmount = spent.stream().mapToLong(BlockTransactionHashIndex::getValue).sum();
+            long accountAmount = spent.stream().filter(txo -> accountTxos.contains(new HashIndex(txo.getHash(), txo.getIndex())))
+                    .mapToLong(BlockTransactionHashIndex::getValue).sum();
+            long createdAmount = walletCoins.createdTxos().getOrDefault(txid, List.of()).stream().mapToLong(BlockTransactionHashIndex::getValue).sum();
+            //The coins a transaction returns to the wallet are acquired at the average rate of those it spent, where it returns no more than it spent
+            AcquisitionRate spentRate = acquisitionRates.get(txid);
+            if(accountAmount > 0 && createdAmount < spentAmount && spentRate != null) {
+                //The account's share is divided last, so that a share that is a whole number of satoshis is found as one
+                BigDecimal accountLeft = BigDecimal.valueOf(spentAmount - createdAmount).multiply(BigDecimal.valueOf(accountAmount));
+                BigDecimal amount = accountLeft.divide(BigDecimal.valueOf(spentAmount), MathContext.DECIMAL128);
+                BigDecimal costBasis = round(spentRate.rate().multiply(amount).movePointLeft(8), currency);
+                Rate rate = getRate(walletCoins.masterWallet(), walletCoins.transactions().get(txid), exchangeSource, currency);
+                //The gain is the difference of the two amounts as they are shown, so that it can be had from them
+                BigDecimal gain = rate == null ? null : round(rate.rate().multiply(amount).movePointLeft(8), currency).subtract(costBasis);
+                disposals.put(txid, new Disposal(amount, costBasis, gain));
+            }
+        }
+
+        return disposals;
+    }
+
+    /**
+     * Returns the coins of every account of the wallet file the given wallet is in, by the transactions that created them and those that spent them.
+     */
+    private static WalletCoins getWalletCoins(Wallet wallet) {
         Wallet accountWallet = wallet.resolveMasterWallet();
         Wallet masterWallet = accountWallet.isMasterWallet() ? accountWallet : accountWallet.getMasterWallet();
         List<Wallet> accountWallets = new ArrayList<>(List.of(masterWallet));
@@ -241,6 +287,15 @@ public class FiatValues {
                 }
             }
         }
+
+        return new WalletCoins(masterWallet, transactions, createdTxos, spentTxos);
+    }
+
+    private Map<Sha256Hash, AcquisitionRate> getAcquisitionRates(WalletCoins walletCoins, ExchangeSource exchangeSource, Currency currency) {
+        Wallet masterWallet = walletCoins.masterWallet();
+        Map<Sha256Hash, BlockTransactionHash> transactions = walletCoins.transactions();
+        Map<Sha256Hash, List<BlockTransactionHashIndex>> createdTxos = walletCoins.createdTxos();
+        Map<Sha256Hash, List<BlockTransactionHashIndex>> spentTxos = walletCoins.spentTxos();
 
         //A transaction follows those that created the coins it spends, however long the chain of them, so they are worked through without recursion
         Map<Sha256Hash, AcquisitionRate> acquisitionRates = new HashMap<>();
@@ -335,4 +390,19 @@ public class FiatValues {
      * @param carried whether the coins, or some part of them, have the cost basis of the coins of the wallet the transaction spent
      */
     public record AcquisitionRate(BigDecimal rate, Rate transactionRate, boolean carried) {}
+
+    /**
+     * What left the wallet in a transaction that spent coins of an account.
+     *
+     * @param amount the amount in satoshis that left the wallet, which is not a whole number where it is the share of one of several accounts that spent coins in the transaction
+     * @param costBasis what that amount was acquired for
+     * @param gain its value at the rate of the transaction less its cost basis, or null where the transaction has no rate
+     */
+    public record Disposal(BigDecimal amount, BigDecimal costBasis, BigDecimal gain) {}
+
+    /**
+     * The coins of a wallet file, by the txid of the transaction that created them and of the one that spent them, with a reference to each of those transactions.
+     */
+    private record WalletCoins(Wallet masterWallet, Map<Sha256Hash, BlockTransactionHash> transactions, Map<Sha256Hash, List<BlockTransactionHashIndex>> createdTxos,
+                               Map<Sha256Hash, List<BlockTransactionHashIndex>> spentTxos) {}
 }

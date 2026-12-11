@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.control;
 
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.TableType;
@@ -26,6 +27,7 @@ import javafx.scene.control.TreeTableColumn;
 import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.Currency;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +40,8 @@ public class TransactionsTreeTable extends CoinTreeTable {
     private Currency fiatCurrency;
     //The cells of the fiat value column follow this, so that a change to the rates updates them alone. Refreshing the table would end the edit of a label
     private final IntegerProperty fiatValuesRevision = new SimpleIntegerProperty();
+    //The cost basis of a spend follows from every coin spent to create the coins it spent, so it is worked out once for all the transactions of the wallet
+    private Map<Sha256Hash, FiatValues.Disposal> disposals;
 
     public void initialize(WalletTransactionsEntry rootEntry) {
         getStyleClass().add("transactions-treetable");
@@ -138,6 +142,27 @@ public class TransactionsTreeTable extends CoinTreeTable {
     }
 
     /**
+     * Returns what left the wallet in the transaction of an entry with its cost basis and gain, which is null for a transaction that spent no coin of this account,
+     * one that returned all it spent to the wallet, and one for which a rate the coins it spent follow from is not known.
+     */
+    public FiatValues.Disposal getDisposal(Entry entry) {
+        if(fiatCurrency != null && entry instanceof TransactionEntry transactionEntry) {
+            if(disposals == null) {
+                try {
+                    disposals = fiatValues.getDisposals(transactionEntry.getWallet(), FiatValues.getExchangeSource(), fiatCurrency);
+                } catch(ConcurrentModificationException e) {
+                    //Another account of the wallet is taking a change to its coins, and the table is refreshed once it has
+                    disposals = Map.of();
+                }
+            }
+
+            return disposals.get(transactionEntry.getBlockTransaction().getHash());
+        }
+
+        return null;
+    }
+
+    /**
      * Applies the fiat value entered for a transaction, which is stored as the rate it implies. No value removes the rate stored for the transaction.
      *
      * @param shownValue the fiat value shown for the transaction when the value was entered, or null where none was
@@ -188,6 +213,7 @@ public class TransactionsTreeTable extends CoinTreeTable {
             fiatCol.setText(fiatCurrency == null ? "Fiat Value" : "Value (" + fiatCurrency.getCurrencyCode() + ")");
 
             setFiatColumnVisible(fiatCol, Config.get().isShowHistoricalFiatValues() && fiatCurrency != null);
+            disposals = null;
             fiatValuesRevision.set(fiatValuesRevision.get() + 1);
 
             if(fiatCol.isVisible()) {
@@ -209,11 +235,13 @@ public class TransactionsTreeTable extends CoinTreeTable {
         setRoot(rootItem);
         rootItem.setExpanded(true);
 
+        updateFiatValues();
         resetSortColumn();
     }
 
     public void updateHistory() {
         setUnitFormat(getRoot().getValue().getWallet());
+        updateFiatValues();
 
         //Transaction entries should have already been updated using WalletTransactionsEntry.updateHistory, so only a resort required
         sort();

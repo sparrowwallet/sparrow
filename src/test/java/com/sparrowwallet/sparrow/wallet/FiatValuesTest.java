@@ -906,4 +906,106 @@ public class FiatValuesTest {
         Assertions.assertEquals(length, acquisitionRates.size());
         assertAcquisitionRate("12345.67891234", false, true, acquisitionRates.get(txid(length)));
     }
+
+    private static void assertDisposal(String amount, String costBasis, String gain, FiatValues.Disposal disposal) {
+        Assertions.assertNotNull(disposal);
+        Assertions.assertEquals(0, new BigDecimal(amount).compareTo(disposal.amount()), disposal.amount().toPlainString());
+        Assertions.assertEquals(new BigDecimal(costBasis), disposal.costBasis());
+        Assertions.assertEquals(gain == null ? null : new BigDecimal(gain), disposal.gain());
+    }
+
+    /**
+     * 1 BTC bought at 10,000 of which 0.1 is spent at 50,000, the fee included: what was spent cost 1,000 and was worth 5,000.
+     */
+    @Test
+    public void gainOfASpendIsTheValueOfWhatLeftTheWalletAtTheRateOfTheTransactionLessItsCostBasis() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex received = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "10000");
+        BlockTransactionHashIndex change = coin(wallet, 2, 1, 90_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+        setRate(wallet, 2, "50000");
+        //The change is spent for less than it cost, with a second coin that cost more
+        BlockTransactionHashIndex second = coin(wallet, 3, 0, 10_000_000L, "2026-11-03T12:00:00Z");
+        setRate(wallet, 3, "60000");
+        spend(4, "2026-11-04T12:00:00Z", change, second);
+        setRate(wallet, 4, "12345.67");
+        //A transaction that returns all it spent, and one that returns more, have nothing that left the wallet
+        BlockTransactionHashIndex third = coin(wallet, 5, 0, BTC, "2026-11-05T12:00:00Z");
+        setRate(wallet, 5, "20000");
+        BlockTransactionHashIndex returned = coin(wallet, 6, 0, BTC, "2026-11-06T12:00:00Z");
+        spend(6, "2026-11-06T12:00:00Z", third);
+        setRate(wallet, 6, "30000");
+        coin(wallet, 7, 0, 2 * BTC, "2026-11-07T12:00:00Z");
+        spend(7, "2026-11-07T12:00:00Z", returned);
+        setRate(wallet, 7, "30000");
+
+        Map<Sha256Hash, FiatValues.Disposal> disposals = fiatValues.getDisposals(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(Set.of(txid(2), txid(4)), disposals.keySet());
+        assertDisposal("10000000", "1000.00", "4000.00", disposals.get(txid(2)));
+        //1 BTC that cost 9,000 and 6,000, worth 12,345.67
+        assertDisposal("100000000", "15000.00", "-2654.33", disposals.get(txid(4)));
+    }
+
+    @Test
+    public void spendHasACostBasisAndNoGainWithoutARateForItsTransactionAndNeitherWhereARateTheCoinsFollowFromIsNotKnown() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex received = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "10000");
+        BlockTransactionHashIndex change = coin(wallet, 2, 0, 75_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+        BlockTransactionHashIndex unknown = coin(wallet, 3, 0, BTC, "2026-11-03T12:00:00Z");
+        spend(4, "2026-11-04T12:00:00Z", change, unknown);
+        setRate(wallet, 4, "50000");
+        BlockTransactionHashIndex gift = coin(wallet, 5, 0, BTC, "2026-11-05T12:00:00Z");
+        setRate(wallet, 5, "0");
+        spend(6, "2026-11-06T12:00:00Z", gift);
+        setRate(wallet, 6, "50000");
+
+        Map<Sha256Hash, FiatValues.Disposal> disposals = fiatValues.getDisposals(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(Set.of(txid(2), txid(6)), disposals.keySet());
+        assertDisposal("25000000", "2500.00", null, disposals.get(txid(2)));
+        //What cost nothing is all gain
+        assertDisposal("100000000", "0.00", "50000.00", disposals.get(txid(6)));
+
+        setRate(wallet, 3, "30000");
+        disposals = fiatValues.getDisposals(wallet, ExchangeSource.COINGECKO, USD);
+        assertDisposal("175000000", "37500.00", "50000.00", disposals.get(txid(4)));
+    }
+
+    /**
+     * A transfer to another account of the wallet file is not a sale, so only its fee left the wallet. It is counted for the account that paid it.
+     */
+    @Test
+    public void whatLeftTheWalletIsCountedOnceAcrossTheAccountsThatSpentCoinsInTheTransaction() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet master = coinWallet();
+        Wallet account = master.addChildWallet(StandardAccount.ACCOUNT_1);
+        BlockTransactionHashIndex received = coin(master, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(master, 1, "10000");
+        BlockTransactionHashIndex transferred = coin(account, 2, 0, 60_000_000L, "2026-11-02T12:00:00Z");
+        BlockTransactionHashIndex change = coin(master, 2, 1, 39_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+        setRate(master, 2, "50000");
+
+        Map<Sha256Hash, FiatValues.Disposal> disposals = fiatValues.getDisposals(master, ExchangeSource.COINGECKO, USD);
+        assertDisposal("1000000", "100.00", "400.00", disposals.get(txid(2)));
+        Assertions.assertEquals(Map.of(), fiatValues.getDisposals(account, ExchangeSource.COINGECKO, USD));
+
+        //Coins of both accounts are spent together, of which a third are those of the first account. 0.3 BTC leaves the wallet
+        BlockTransactionHashIndex added = coin(account, 3, 0, 18_000_000L, "2026-11-03T12:00:00Z");
+        setRate(master, 3, "20000");
+        coin(account, 4, 0, 87_000_000L, "2026-11-04T12:00:00Z");
+        spend(4, "2026-11-04T12:00:00Z", transferred, change, added);
+        setRate(master, 4, "40000");
+
+        FiatValues.Disposal masterDisposal = fiatValues.getDisposals(master, ExchangeSource.COINGECKO, USD).get(txid(4));
+        FiatValues.Disposal accountDisposal = fiatValues.getDisposals(account, ExchangeSource.COINGECKO, USD).get(txid(4));
+        //1.17 BTC that cost 13,500 are spent: 0.3 BTC of it cost 3,461.54 and is worth 12,000
+        assertDisposal("10000000", "1153.85", "2846.15", masterDisposal);
+        assertDisposal("20000000", "2307.69", "5692.31", accountDisposal);
+        Assertions.assertEquals(new BigDecimal("3461.54"), masterDisposal.costBasis().add(accountDisposal.costBasis()));
+    }
 }

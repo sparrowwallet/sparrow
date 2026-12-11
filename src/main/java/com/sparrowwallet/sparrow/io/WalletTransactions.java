@@ -2,6 +2,7 @@ package com.sparrowwallet.sparrow.io;
 
 import com.csvreader.CsvWriter;
 import com.sparrowwallet.drongo.BitcoinUnit;
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.TransactionInput;
 import com.sparrowwallet.drongo.protocol.TransactionOutput;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
@@ -87,9 +88,16 @@ public class WalletTransactions implements WalletExport {
             writer.write("Fee (" + bitcoinUnit.getLabel() + ")");
             if(fiatCurrency != null) {
                 writer.write("Value (" + fiatCurrency.getCurrencyCode() + ")");
+                writer.write("Cost Basis (" + fiatCurrency.getCurrencyCode() + ")");
+                writer.write("Gain (" + fiatCurrency.getCurrencyCode() + ")");
             }
             writer.write("Txid");
             writer.endRecord();
+
+            Map<Sha256Hash, FiatValues.Disposal> disposals = Map.of();
+            if(fiatCurrency != null) {
+                disposals = fiatValues.getDisposals(walletTransactionsEntry.getWallet(), exchangeSource, fiatCurrency);
+            }
 
             for(Entry entry : walletTransactionsEntry.getChildren()) {
                 TransactionEntry txEntry = (TransactionEntry)entry;
@@ -103,6 +111,10 @@ public class WalletTransactions implements WalletExport {
                     //The value is that of the rate stored for the transaction where there is one, as it is in the transactions table
                     FiatValues.Rate rate = fiatValues.getRate(txEntry.getWallet(), txEntry.getBlockTransaction(), exchangeSource, fiatCurrency);
                     writer.write(rate == null ? "" : getFiatValue(FiatValues.getValue(rate.rate(), txEntry.getValue(), fiatCurrency)));
+                    //A transaction that spent coins of the wallet has the cost of what left the wallet in it, and the gain made on that
+                    FiatValues.Disposal disposal = disposals.get(txEntry.getBlockTransaction().getHash());
+                    writer.write(disposal == null ? "" : getFiatValue(disposal.costBasis()));
+                    writer.write(disposal == null || disposal.gain() == null ? "" : getFiatValue(disposal.gain()));
                 }
                 writer.write(txEntry.getBlockTransaction().getHash().toString());
                 writer.endRecord();
@@ -111,11 +123,16 @@ public class WalletTransactions implements WalletExport {
             if(fiatCurrency != null) {
                 writer.endRecord();
                 writer.writeComment(" Historical " + fiatCurrency.getCurrencyCode() + " values are taken from daily rates and should only be considered as approximate.");
+                writer.writeComment(" The cost basis and gain of a transaction are those of the amount that left the wallet in it" +
+                        " at the average rate the coins it spent were acquired at.");
             }
 
             writer.close();
         } catch(IOException e) {
             throw new ExportException("Error writing transactions CSV", e);
+        } catch(ConcurrentModificationException e) {
+            //The cost basis follows from the coins of every account of the wallet, one of which is taking a change to its coins
+            throw new ExportException("The wallet is being updated. Try exporting the transactions again.", e);
         }
     }
 
@@ -153,7 +170,8 @@ public class WalletTransactions implements WalletExport {
 
     @Override
     public String getWalletExportDescription() {
-        return "Exports a CSV file containing dates and values of the transactions in this wallet. Additionally, if a fiat currency has been configured, the fiat value on the day they were first included in the blockchain.";
+        return "Exports a CSV file containing dates and values of the transactions in this wallet. Additionally, if a fiat currency has been configured, " +
+                "the fiat value on the day they were first included in the blockchain, and the cost basis and gain of the amounts spent.";
     }
 
     @Override

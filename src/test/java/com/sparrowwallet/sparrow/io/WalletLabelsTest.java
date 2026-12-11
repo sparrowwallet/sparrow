@@ -210,13 +210,13 @@ public class WalletLabelsTest {
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
             new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
             List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
-            Assertions.assertTrue(lines.getFirst().contains("Value (USD)"), lines.getFirst());
+            Assertions.assertTrue(lines.getFirst().endsWith(",Value (USD),Cost Basis (USD),Gain (USD),Txid"), lines.getFirst());
 
-            //300,000 sats were received at a rate of 36,000, and no rate is held for the day they were spent
+            //300,000 sats were received at a rate of 36,000, and no rate is held for the day 100,000 of them were spent: they have their cost, and no value or gain
             String fundingLine = lines.stream().filter(line -> line.endsWith(testWallet.fundingBlkTx.getHashAsString())).findFirst().orElseThrow();
             String spendingLine = lines.stream().filter(line -> line.endsWith(testWallet.spendingBlkTx.getHashAsString())).findFirst().orElseThrow();
-            Assertions.assertTrue(fundingLine.startsWith("2023-11-14 22:13:20,") && fundingLine.contains(",108.00,"), fundingLine);
-            Assertions.assertTrue(spendingLine.startsWith("2023-11-15 22:13:20,") && spendingLine.contains(",," + testWallet.spendingBlkTx.getHashAsString()), spendingLine);
+            Assertions.assertTrue(fundingLine.startsWith("2023-11-14 22:13:20,") && fundingLine.endsWith(",108.00,,," + testWallet.fundingBlkTx.getHashAsString()), fundingLine);
+            Assertions.assertTrue(spendingLine.startsWith("2023-11-15 22:13:20,") && spendingLine.endsWith(",,36.00,," + testWallet.spendingBlkTx.getHashAsString()), spendingLine);
         } finally {
             TimeZone.setDefault(defaultTimeZone);
             AppServices.onlineProperty().set(false);
@@ -251,20 +251,22 @@ public class WalletLabelsTest {
             List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
             String fundingLine = lines.stream().filter(line -> line.endsWith(fundingTxid)).findFirst().orElseThrow();
             String spendingLine = lines.stream().filter(line -> line.endsWith(spendingTxid)).findFirst().orElseThrow();
-            Assertions.assertTrue(fundingLine.endsWith(",120.00," + fundingTxid), fundingLine);
+            Assertions.assertTrue(fundingLine.endsWith(",120.00,,," + fundingTxid), fundingLine);
             long spendingSats = testWallet.walletForm.getWalletTransactionsEntry().getChildren().stream()
                     .filter(entry -> ((TransactionEntry)entry).getBlockTransaction().getHash().equals(testWallet.spendingBlkTx.getHash())).findFirst().orElseThrow().getValue();
             BigDecimal spendingValue = new BigDecimal("37000").multiply(BigDecimal.valueOf(spendingSats)).movePointLeft(8).setScale(2, RoundingMode.HALF_UP);
-            Assertions.assertTrue(spendingSats < 0 && spendingLine.endsWith("," + spendingValue.toPlainString() + "," + spendingTxid), spendingLine);
+            //The 100,000 sats spent cost 40.00 at the stored rate they were received at, and were worth 37.00 on the day they were spent
+            Assertions.assertEquals(-100000L, spendingSats);
+            Assertions.assertTrue(spendingLine.endsWith("," + spendingValue.toPlainString() + ",40.00,-3.00," + spendingTxid), spendingLine);
 
             //A value is written with the decimal places of its currency, and a rate stored for one currency is not the rate of another
             Config.get().setFiatCurrency(jpy);
             outputStream = new ByteArrayOutputStream();
             new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
             lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
-            Assertions.assertTrue(lines.getFirst().contains("Value (JPY)"), lines.getFirst());
+            Assertions.assertTrue(lines.getFirst().endsWith(",Value (JPY),Cost Basis (JPY),Gain (JPY),Txid"), lines.getFirst());
             fundingLine = lines.stream().filter(line -> line.endsWith(fundingTxid)).findFirst().orElseThrow();
-            Assertions.assertTrue(fundingLine.endsWith(",16201," + fundingTxid), fundingLine);
+            Assertions.assertTrue(fundingLine.endsWith(",16201,,," + fundingTxid), fundingLine);
 
             //The rate recorded when a transaction was first seen is the rate of the transaction, not the rate of the day it went on to confirm
             testWallet.wallet.setFiatRate(testWallet.spendingBlkTx.getHash(), jpy, new FiatRate(new BigDecimal("5600000"), FiatRate.Source.RECORDED));
@@ -272,7 +274,7 @@ public class WalletLabelsTest {
             new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> null).exportWallet(testWallet.wallet, outputStream, null);
             spendingLine = outputStream.toString(StandardCharsets.UTF_8).lines().filter(line -> line.endsWith(spendingTxid)).findFirst().orElseThrow();
             BigDecimal recordedValue = new BigDecimal("5600000").multiply(BigDecimal.valueOf(spendingSats)).movePointLeft(8).setScale(0, RoundingMode.HALF_UP);
-            Assertions.assertTrue(spendingLine.endsWith("," + recordedValue.toPlainString() + "," + spendingTxid), spendingLine);
+            Assertions.assertTrue(spendingLine.endsWith("," + recordedValue.toPlainString() + ",5400,200," + spendingTxid), spendingLine);
         } finally {
             AppServices.onlineProperty().set(false);
             Config.get().setFiatCurrency(null);
@@ -311,8 +313,9 @@ public class WalletLabelsTest {
             outputStream = new ByteArrayOutputStream();
             new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> usdRate).exportWallet(testWallet.wallet, outputStream, null);
             List<String> lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
-            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",99.00," + fundingTxid)), lines.toString());
-            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",," + spendingTxid)), lines.toString());
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",99.00,,," + fundingTxid)), lines.toString());
+            //What was spent has its cost, and neither a value nor a gain without a rate in the fiat currency
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",,33.00,," + spendingTxid)), lines.toString());
 
             //The current rate in the fiat currency is used for the transaction confirmed today
             CurrencyRate eurRate = new CurrencyRate(eur, 34000.0);
@@ -326,7 +329,7 @@ public class WalletLabelsTest {
             outputStream = new ByteArrayOutputStream();
             new WalletTransactions(testWallet.walletForm, new HistoricalRateCache(ratesDir, clock), () -> eurRate).exportWallet(testWallet.wallet, outputStream, null);
             lines = outputStream.toString(StandardCharsets.UTF_8).lines().toList();
-            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",-34.00," + spendingTxid)), lines.toString());
+            Assertions.assertTrue(lines.stream().anyMatch(line -> line.endsWith(",-34.00,33.00,1.00," + spendingTxid)), lines.toString());
         } finally {
             AppServices.onlineProperty().set(false);
             Config.get().setFiatCurrency(null);

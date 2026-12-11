@@ -172,7 +172,15 @@ public class TransactionsController extends WalletFormController implements Init
             mempoolBalance.setValue(walletTransactionsEntry.getMempoolBalance());
             balanceChart.update(walletTransactionsEntry);
             setTransactionCount(walletTransactionsEntry);
+        } else if(getMasterWallet(event.getWallet()) == getMasterWallet(walletForm.getWallet())) {
+            //The cost basis of what a transaction of this account spent can follow from the coins of another account of the wallet
+            transactionsTable.updateFiatValues();
         }
+    }
+
+    private static Wallet getMasterWallet(Wallet wallet) {
+        Wallet accountWallet = wallet.resolveMasterWallet();
+        return accountWallet.isMasterWallet() ? accountWallet : accountWallet.getMasterWallet();
     }
 
     @Subscribe
@@ -206,8 +214,7 @@ public class TransactionsController extends WalletFormController implements Init
     @Subscribe
     public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
         //The rates stored for the transactions of an account or a nested wallet are those of its master wallet
-        Wallet wallet = getWalletForm().getWallet();
-        if(event.getWallet() == (wallet.isMasterWallet() ? wallet : wallet.getMasterWallet())) {
+        if(event.getWallet() == getMasterWallet(getWalletForm().getWallet())) {
             transactionsTable.updateFiatValues();
         }
     }
