@@ -253,6 +253,64 @@ public class WalletFormTest {
     }
 
     /**
+     * The terminal builds the transactions only when they are first viewed, which can be after the full history has loaded. Leaving a transaction out
+     * then has to warn just as it does when the history finishes loading, while the desktop builds them before loading, when nothing has been checked yet.
+     */
+    @Test
+    public void warnsOfAnIncompleteTransactionWhenTheTransactionsAreFirstBuiltAfterLoading() {
+        Wallet wallet = WalletTransactionsEntryTest.testWallet();
+        BlockTransaction funding = WalletTransactionsEntryTest.receive(wallet, 0, 100000L);
+        WalletTransactionsEntryTest.transfer(wallet, funding, 1, 90000L);
+
+        WalletForm loadedForm = new WalletForm(null, wallet);
+        try {
+            loadedForm.fullHistoryLoaded();
+            assertTrue(warns(loadedForm::getWalletTransactionsEntry));
+            assertTrue(loadedForm.getWalletTransactionsEntry().hasIncompleteTransactions());
+        } finally {
+            loadedForm.getWalletTransactionsEntry().unregisterForConfirmations();
+        }
+
+        WalletForm loadingForm = new WalletForm(null, wallet);
+        try {
+            assertFalse(warns(loadingForm::getWalletTransactionsEntry));
+        } finally {
+            loadingForm.getWalletTransactionsEntry().unregisterForConfirmations();
+        }
+    }
+
+    /**
+     * The path that must keep working: a wallet whose transactions are all complete builds them after loading without a warning.
+     */
+    @Test
+    public void doesNotWarnWhereTheTransactionsAreCompleteWhenFirstBuiltAfterLoading() {
+        Wallet wallet = WalletTransactionsEntryTest.testWallet();
+        WalletTransactionsEntryTest.receive(wallet, 0, 100000L);
+
+        WalletForm walletForm = new WalletForm(null, wallet);
+        try {
+            walletForm.fullHistoryLoaded();
+            assertFalse(warns(walletForm::getWalletTransactionsEntry));
+        } finally {
+            walletForm.getWalletTransactionsEntry().unregisterForConfirmations();
+        }
+    }
+
+    /**
+     * Returns whether the wallet form warned while running the given call. The warning is posted through Platform.runLater, and no test here starts the
+     * JavaFX toolkit, so reaching that call is observable as its refusal.
+     */
+    private static boolean warns(Runnable call) {
+        try {
+            call.run();
+            return false;
+        } catch(IllegalStateException e) {
+            assertEquals("Toolkit not initialized", e.getMessage());
+            return true;
+        }
+    }
+
+    /**
      * Returns whether the wallet form reported changed nodes. They are posted through Platform.runLater, and no test here starts the JavaFX toolkit,
      * so reaching that call is observable as its refusal.
      */

@@ -148,6 +148,7 @@ public class WalletTransactionsEntryTest {
         BlockTransaction funding = receive(wallet, 0, 100000L);
         WalletTransactionsEntry walletTransactionsEntry = new WalletTransactionsEntry(wallet);
         assertEquals(100000L, walletTransactionsEntry.getBalance());
+        assertFalse(walletTransactionsEntry.hasIncompleteTransactions());
 
         NotificationListener listener = new NotificationListener();
         EventManager.get().register(listener);
@@ -159,13 +160,15 @@ public class WalletTransactionsEntryTest {
             assertEquals(1, walletTransactionsEntry.getChildren().size());
             assertEquals(100000L, walletTransactionsEntry.getBalance());
             assertTrue(listener.events.isEmpty());
+            assertTrue(walletTransactionsEntry.hasIncompleteTransactions());
 
-            //Arriving beside a complete entry, it is still not part of what that one is notified with
+            //Arriving beside a complete entry, it is still not part of what that one is notified with, and is still reported as left out
             BlockTransaction received = receive(wallet, 1, 200000L);
             walletTransactionsEntry.updateTransactions();
 
             assertEquals(2, walletTransactionsEntry.getChildren().size());
             assertEquals(300000L, walletTransactionsEntry.getBalance());
+            assertTrue(walletTransactionsEntry.hasIncompleteTransactions());
             assertEquals(1, listener.events.size());
             assertEquals(List.of(received), listener.events.getFirst().getBlockTransactions());
             assertEquals(200000L, listener.events.getFirst().getTotalValue());
@@ -177,6 +180,7 @@ public class WalletTransactionsEntryTest {
 
             assertEquals(3, walletTransactionsEntry.getChildren().size());
             assertEquals(290000L, walletTransactionsEntry.getBalance());
+            assertFalse(walletTransactionsEntry.hasIncompleteTransactions());
             assertEquals(2, listener.events.size());
             assertEquals(List.of(transfer), listener.events.getLast().getBlockTransactions());
             assertEquals(-10000L, listener.events.getLast().getTotalValue());
@@ -201,6 +205,7 @@ public class WalletTransactionsEntryTest {
         try {
             assertEquals(1, walletTransactionsEntry.getChildren().size());
             assertEquals(100000L, walletTransactionsEntry.getBalance());
+            assertTrue(walletTransactionsEntry.hasIncompleteTransactions());
 
             //Once the funding node records the spend, a refresh adds the entry at what it moved, and a new model includes it
             BlockTransactionHashIndex fundingOutput = receiveNode(wallet, 0).getTransactionOutputs().iterator().next();
@@ -209,19 +214,21 @@ public class WalletTransactionsEntryTest {
 
             assertEquals(2, walletTransactionsEntry.getChildren().size());
             assertEquals(90000L, walletTransactionsEntry.getBalance());
+            assertFalse(walletTransactionsEntry.hasIncompleteTransactions());
             assertEquals(1, listener.events.size());
             assertEquals(List.of(transfer), listener.events.getFirst().getBlockTransactions());
 
             WalletTransactionsEntry rebuilt = new WalletTransactionsEntry(wallet);
             assertEquals(2, rebuilt.getChildren().size());
             assertEquals(90000L, rebuilt.getBalance());
+            assertFalse(rebuilt.hasIncompleteTransactions());
         } finally {
             EventManager.get().unregister(listener);
             walletTransactionsEntry.unregisterForConfirmations();
         }
     }
 
-    private static BlockTransaction transfer(Wallet wallet, BlockTransaction funding, int index, long value) {
+    static BlockTransaction transfer(Wallet wallet, BlockTransaction funding, int index, long value) {
         WalletNode node = receiveNode(wallet, index);
         Transaction transaction = new Transaction();
         transaction.addInput(funding.getHash(), 0, new Script(new byte[0]));

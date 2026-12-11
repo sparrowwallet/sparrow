@@ -22,6 +22,8 @@ import java.util.stream.Collectors;
 public class WalletTransactionsEntry extends Entry {
     private static final Logger log = LoggerFactory.getLogger(WalletTransactionsEntry.class);
 
+    private boolean incompleteTransactions;
+
     public WalletTransactionsEntry(Wallet wallet) {
         this(wallet, false);
     }
@@ -29,7 +31,7 @@ public class WalletTransactionsEntry extends Entry {
     public WalletTransactionsEntry(Wallet wallet, boolean includeAllChildWallets) {
         super(wallet, wallet.getDisplayName(), getWalletTransactions(wallet, includeAllChildWallets).stream().map(WalletTransaction::getTransactionEntry).collect(Collectors.toList()));
         Map<HashIndex, BlockTransactionHashIndex> walletTxos = getWalletTxos(wallet, includeAllChildWallets);
-        getChildren().removeIf(entry -> !((TransactionEntry)entry).isComplete(walletTxos));
+        incompleteTransactions = getChildren().removeIf(entry -> !((TransactionEntry)entry).isComplete(walletTxos));
         calculateBalances(false); //No need to resort
     }
 
@@ -90,7 +92,9 @@ public class WalletTransactionsEntry extends Entry {
         //An incomplete entry is missing some of the wallet's inputs or outputs, so its value is not yet what the transaction moved. It is removed
         //before the balances are calculated and left out of the notification, and is added again once the rest of the history has arrived
         List<Entry> entriesComplete = entriesAdded.stream().filter(txEntry -> ((TransactionEntry)txEntry).isComplete(walletTxos)).collect(Collectors.toList());
-        if(entriesAdded.size() > entriesComplete.size()) {
+        //An entry left out before is not among the children, so it is added and checked again here, and the incomplete entries found are all of them
+        incompleteTransactions = entriesAdded.size() > entriesComplete.size();
+        if(incompleteTransactions) {
             Set<Entry> incompleteEntries = new HashSet<>(entriesAdded);
             entriesComplete.forEach(incompleteEntries::remove);
             for(Entry entry : incompleteEntries) {
@@ -108,6 +112,10 @@ public class WalletTransactionsEntry extends Entry {
         }
 
         entriesComplete.forEach(entry -> ((TransactionEntry)entry).registerForConfirmations());
+    }
+
+    public boolean hasIncompleteTransactions() {
+        return incompleteTransactions;
     }
 
     public void registerForConfirmations() {

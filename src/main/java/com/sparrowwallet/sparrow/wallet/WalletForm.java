@@ -9,6 +9,7 @@ import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.Interface;
 import com.sparrowwallet.sparrow.WalletTabData;
 import com.sparrowwallet.sparrow.control.WalletIcon;
 import com.sparrowwallet.sparrow.event.*;
@@ -63,6 +64,7 @@ public class WalletForm {
     private boolean spPendingRefresh;
 
     private boolean closed;
+    private boolean historyLoaded;
 
     private final BooleanProperty lockedProperty = new SimpleBooleanProperty(false);
 
@@ -186,6 +188,9 @@ public class WalletForm {
                 if(historyService.getValue()) {
                     EventManager.get().post(new WalletHistoryFinishedEvent(wallet));
                     updateWallets(blockHeight, previousWallet);
+                    if(walletTransactionNodes == null) {
+                        warnIfIncompleteTransactions();
+                    }
                 }
             });
             historyService.setOnFailed(workerStateEvent -> {
@@ -248,6 +253,7 @@ public class WalletForm {
             if(scanService.getValue()) {
                 EventManager.get().post(new WalletHistoryFinishedEvent(wallet));
                 updateWallets(blockHeight, previousWallet);
+                warnIfIncompleteTransactions();
             } else {
                 //The payments a scan finds are added to the wallet before their history is fetched, and must be saved even where that fetch is not made
                 updateWallets(null, previousWallet);
@@ -271,6 +277,30 @@ public class WalletForm {
         EventManager.get().post(new WalletHistoryStartedEvent(wallet, null));
         spScanInProgress = true;
         scanService.start();
+    }
+
+    /**
+     * Warns that a transaction is still left out of the transactions once the full history has loaded. Until then the rest of its history may
+     * be yet to arrive, but afterwards it is added again only if a later change to the history completes it, and until then the balance shown in
+     * the transactions differs from that of the UTXOs.
+     * The check is queued after the history change events posted in updating the wallet, so that the transactions include the history just loaded.
+     */
+    private void warnIfIncompleteTransactions() {
+        Platform.runLater(this::fullHistoryLoaded);
+    }
+
+    void fullHistoryLoaded() {
+        historyLoaded = true;
+        if(!closed && walletTransactionsEntry != null && walletTransactionsEntry.hasIncompleteTransactions()) {
+            warnOfIncompleteTransactions();
+        }
+    }
+
+    private void warnOfIncompleteTransactions() {
+        log.warn("Transaction history for " + wallet.getFullName() + " is incomplete after loading");
+        String refresh = Interface.get() == Interface.TERMINAL ? "Refresh in Transactions" : "View > Refresh Wallet";
+        String status = "Transaction history for " + wallet.getFullDisplayName() + " is incomplete, reload it with " + refresh;
+        Platform.runLater(() -> EventManager.get().post(new StatusEvent(status, 120)));
     }
 
     private void firePendingRefreshIfRequested() {
@@ -530,6 +560,10 @@ public class WalletForm {
         if(walletTransactionsEntry == null) {
             walletTransactionsEntry = new WalletTransactionsEntry(wallet);
             walletTransactionsEntry.registerForConfirmations();
+            //The terminal builds the transactions when they are first viewed, which can follow the full history having loaded and been checked without them
+            if(historyLoaded && walletTransactionsEntry.hasIncompleteTransactions()) {
+                warnOfIncompleteTransactions();
+            }
         }
 
         return walletTransactionsEntry;
@@ -607,6 +641,7 @@ public class WalletForm {
             walletTransactionsEntry = null;
             walletUtxosEntry = null;
             accountEntries.clear();
+            historyLoaded = false;
             EventManager.get().post(new WalletNodesChangedEvent(wallet));
 
             //Clear the cache - we will need to fetch everything again
