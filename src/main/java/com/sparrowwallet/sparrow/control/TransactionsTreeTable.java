@@ -8,7 +8,6 @@ import com.sparrowwallet.drongo.wallet.WalletTable;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.EventManager;
-import com.sparrowwallet.sparrow.event.ShowHistoricalFiatValuesEvent;
 import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.net.ExchangeSource;
@@ -21,7 +20,6 @@ import javafx.beans.property.IntegerProperty;
 import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.SimpleIntegerProperty;
 import javafx.scene.control.ButtonType;
-import javafx.scene.control.CheckMenuItem;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.TreeTableColumn;
 
@@ -29,7 +27,6 @@ import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Currency;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -94,18 +91,7 @@ public class TransactionsTreeTable extends CoinTreeTable {
         balanceCol.setSortable(true);
         getColumns().add(balanceCol);
 
-        ContextMenu contextMenu = new ContextMenu();
-        CheckMenuItem showFiatValueItem = new CheckMenuItem("Show Historical Fiat Values");
-        contextMenu.setOnShowing(event -> {
-            showFiatValueItem.setSelected(Config.get().isShowHistoricalFiatValues());
-            showFiatValueItem.setDisable(fiatCurrency == null);
-        });
-        showFiatValueItem.setOnAction(event -> {
-            boolean show = !Config.get().isShowHistoricalFiatValues();
-            Config.get().setShowHistoricalFiatValues(show);
-            EventManager.get().post(new ShowHistoricalFiatValuesEvent(show));
-        });
-        contextMenu.getItems().add(showFiatValueItem);
+        ContextMenu contextMenu = createHistoricalFiatValuesMenu(() -> fiatCurrency);
         getColumns().forEach(col -> col.setContextMenu(contextMenu));
 
         //A table stored before the fiat value column was added has the widths and the sort column of the other columns
@@ -201,16 +187,7 @@ public class TransactionsTreeTable extends CoinTreeTable {
             fiatCurrency = FiatValues.getCurrency();
             fiatCol.setText(fiatCurrency == null ? "Fiat Value" : "Value (" + fiatCurrency.getCurrencyCode() + ")");
 
-            boolean show = Config.get().isShowHistoricalFiatValues() && fiatCurrency != null;
-            if(show != fiatCol.isVisible()) {
-                //The other columns make room in proportion to their widths and take it up again in the same proportion, so that each returns to the width it had
-                List<TreeTableColumn<Entry, ?>> otherCols = getColumns().stream().filter(column -> column != fiatCol).toList();
-                double otherWidths = otherCols.stream().mapToDouble(TreeTableColumn::getWidth).sum();
-                double scale = (otherWidths + (show ? -fiatCol.getWidth() : fiatCol.getWidth())) / otherWidths;
-                otherCols.forEach(column -> column.setPrefWidth(column.getWidth() * scale));
-                fiatCol.setVisible(show);
-            }
-
+            setFiatColumnVisible(fiatCol, Config.get().isShowHistoricalFiatValues() && fiatCurrency != null);
             fiatValuesRevision.set(fiatValuesRevision.get() + 1);
 
             if(fiatCol.isVisible()) {

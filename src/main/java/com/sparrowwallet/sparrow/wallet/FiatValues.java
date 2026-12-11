@@ -1,8 +1,10 @@
 package com.sparrowwallet.sparrow.wallet;
 
+import com.sparrowwallet.drongo.protocol.HashIndex;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHash;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.AppServices;
@@ -12,16 +14,23 @@ import com.sparrowwallet.sparrow.net.ExchangeSource;
 import com.sparrowwallet.sparrow.net.HistoricalRateCache;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Currency;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -199,6 +208,102 @@ public class FiatValues {
     }
 
     /**
+     * Returns the acquisition rate of the transactions of the wallet file the given wallet is in, keyed by txid: the price of one bitcoin at which the coins a transaction
+     * gave the wallet were acquired. The cost basis of a coin is its amount at the acquisition rate of the transaction that created it.
+     *
+     * A transaction that spends no coin of the wallet gives it coins at the rate of the transaction. One that spends coins of the wallet passes their cost basis on,
+     * and the coins it returns to the wallet share it in proportion to their amounts. Change then has the cost of the coins it is the change of, and not the rate of the
+     * day they were spent on. Where such a transaction returns more than it spent of the wallet's, as one that another party added inputs to can, the excess is
+     * acquired at the rate of the transaction. The wallet is every account of the wallet file, so that a transfer between accounts keeps its cost basis.
+     *
+     * A transaction has no acquisition rate where a rate it depends on is not known, and nor then does any transaction that spends the coins it gave the wallet.
+     */
+    public Map<Sha256Hash, AcquisitionRate> getAcquisitionRates(Wallet wallet, ExchangeSource exchangeSource, Currency currency) {
+        Wallet accountWallet = wallet.resolveMasterWallet();
+        Wallet masterWallet = accountWallet.isMasterWallet() ? accountWallet : accountWallet.getMasterWallet();
+        List<Wallet> accountWallets = new ArrayList<>(List.of(masterWallet));
+        masterWallet.getChildWallets().stream().filter(childWallet -> !childWallet.isNested()).forEach(accountWallets::add);
+
+        Map<Sha256Hash, BlockTransactionHash> transactions = new LinkedHashMap<>();
+        Map<Sha256Hash, List<BlockTransactionHashIndex>> createdTxos = new HashMap<>();
+        Map<Sha256Hash, List<BlockTransactionHashIndex>> spentTxos = new HashMap<>();
+        Set<HashIndex> walletTxos = new HashSet<>();
+        for(Wallet account : accountWallets) {
+            for(BlockTransactionHashIndex txo : account.getWalletTxos().keySet()) {
+                //A coin counted twice would have twice its share of the cost basis
+                if(walletTxos.add(new HashIndex(txo.getHash(), txo.getIndex()))) {
+                    transactions.putIfAbsent(txo.getHash(), txo);
+                    createdTxos.computeIfAbsent(txo.getHash(), txid -> new ArrayList<>()).add(txo);
+                    if(txo.isSpent()) {
+                        transactions.putIfAbsent(txo.getSpentBy().getHash(), txo.getSpentBy());
+                        spentTxos.computeIfAbsent(txo.getSpentBy().getHash(), txid -> new ArrayList<>()).add(txo);
+                    }
+                }
+            }
+        }
+
+        //A transaction follows those that created the coins it spends, however long the chain of them, so they are worked through without recursion
+        Map<Sha256Hash, AcquisitionRate> acquisitionRates = new HashMap<>();
+        Set<Sha256Hash> started = new HashSet<>();
+        Set<Sha256Hash> finished = new HashSet<>();
+        Deque<Sha256Hash> pending = new ArrayDeque<>();
+        for(Sha256Hash walletTxid : transactions.keySet()) {
+            pending.push(walletTxid);
+            while(!pending.isEmpty()) {
+                Sha256Hash txid = pending.peek();
+                List<BlockTransactionHashIndex> spent = spentTxos.getOrDefault(txid, List.of());
+                List<Sha256Hash> unfinished = spent.stream().map(BlockTransactionHash::getHash).filter(fundingTxid -> !finished.contains(fundingTxid)).distinct().toList();
+                if(finished.contains(txid)) {
+                    pending.pop();
+                } else if(started.add(txid) && !unfinished.isEmpty()) {
+                    unfinished.forEach(pending::push);
+                } else {
+                    //A transaction started before those it follows were finished cannot follow itself, so what is not finished by now has no rate
+                    pending.pop();
+                    finished.add(txid);
+                    Rate rate = getRate(masterWallet, transactions.get(txid), exchangeSource, currency);
+                    AcquisitionRate acquisitionRate = getAcquisitionRate(rate, spent, createdTxos.getOrDefault(txid, List.of()), acquisitionRates);
+                    if(acquisitionRate != null) {
+                        acquisitionRates.put(txid, acquisitionRate);
+                    }
+                }
+            }
+        }
+
+        return acquisitionRates;
+    }
+
+    private static AcquisitionRate getAcquisitionRate(Rate rate, List<BlockTransactionHashIndex> spent, List<BlockTransactionHashIndex> created,
+                                                      Map<Sha256Hash, AcquisitionRate> acquisitionRates) {
+        if(spent.isEmpty()) {
+            return rate == null ? null : new AcquisitionRate(rate.rate(), rate, false);
+        }
+
+        //The cost basis of the coins spent is kept as a price multiplied by satoshis, which is divided once
+        BigDecimal spentBasis = BigDecimal.ZERO;
+        for(BlockTransactionHashIndex txo : spent) {
+            AcquisitionRate fundingRate = acquisitionRates.get(txo.getHash());
+            if(fundingRate == null) {
+                return null;
+            }
+
+            spentBasis = spentBasis.add(fundingRate.rate().multiply(BigDecimal.valueOf(txo.getValue())));
+        }
+
+        long spentAmount = spent.stream().mapToLong(BlockTransactionHashIndex::getValue).sum();
+        long createdAmount = created.stream().mapToLong(BlockTransactionHashIndex::getValue).sum();
+        if(createdAmount <= spentAmount && spentAmount > 0) {
+            return new AcquisitionRate(spentBasis.divide(BigDecimal.valueOf(spentAmount), MathContext.DECIMAL128), null, true);
+        } else if(createdAmount > spentAmount && rate != null) {
+            //The wallet has more than it spent, and the excess was received at the rate of the transaction
+            BigDecimal createdBasis = spentBasis.add(rate.rate().multiply(BigDecimal.valueOf(createdAmount - spentAmount)));
+            return new AcquisitionRate(createdBasis.divide(BigDecimal.valueOf(createdAmount), MathContext.DECIMAL128), rate, true);
+        }
+
+        return null;
+    }
+
+    /**
      * Returns the fiat value of an amount in satoshis at the given rate, with the sign of the amount, rounded to the number of decimal places the currency is written with.
      */
     public static BigDecimal getValue(BigDecimal rate, long amount, Currency currency) {
@@ -222,4 +327,12 @@ public class FiatValues {
      * A daily rate of the exchange source has the UTC day it is the rate of, which is null for a stored rate and for the current rate.
      */
     public record Rate(BigDecimal rate, FiatRate.Source source, LocalDate day) {}
+
+    /**
+     * The price of one bitcoin at which the coins a transaction gave the wallet were acquired.
+     *
+     * @param transactionRate the rate of the transaction where the coins, or some part of them, were received in it, and otherwise null
+     * @param carried whether the coins, or some part of them, have the cost basis of the coins of the wallet the transaction spent
+     */
+    public record AcquisitionRate(BigDecimal rate, Rate transactionRate, boolean carried) {}
 }

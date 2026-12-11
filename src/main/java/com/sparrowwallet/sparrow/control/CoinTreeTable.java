@@ -11,6 +11,7 @@ import com.sparrowwallet.sparrow.CurrencyRate;
 import com.sparrowwallet.sparrow.UnitFormat;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.ShowHistoricalFiatValuesEvent;
 import com.sparrowwallet.sparrow.event.WalletTableChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletAddressesChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletDataChangedEvent;
@@ -41,10 +42,12 @@ import javafx.scene.layout.StackPane;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Currency;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class CoinTreeTable extends TreeTableView<Entry> {
@@ -312,6 +315,42 @@ public class CoinTreeTable extends TreeTableView<Entry> {
         }
 
         return bitcoindClient.getCachedPrunedDate();
+    }
+
+    /**
+     * Returns the menu of the columns of a table that has a column of historical fiat values, from which they are shown and hidden in every table that has one.
+     *
+     * @param fiatCurrency the currency the fiat values of the table are in, which is null where they cannot be shown
+     */
+    protected ContextMenu createHistoricalFiatValuesMenu(Supplier<Currency> fiatCurrency) {
+        ContextMenu contextMenu = new ContextMenu();
+        CheckMenuItem showFiatValueItem = new CheckMenuItem("Show Historical Fiat Values");
+        contextMenu.setOnShowing(event -> {
+            showFiatValueItem.setSelected(Config.get().isShowHistoricalFiatValues());
+            showFiatValueItem.setDisable(fiatCurrency.get() == null);
+        });
+        showFiatValueItem.setOnAction(event -> {
+            boolean show = !Config.get().isShowHistoricalFiatValues();
+            Config.get().setShowHistoricalFiatValues(show);
+            EventManager.get().post(new ShowHistoricalFiatValuesEvent(show));
+        });
+        contextMenu.getItems().add(showFiatValueItem);
+
+        return contextMenu;
+    }
+
+    /**
+     * Shows or hides a column of historical fiat values within the width the table has.
+     */
+    protected void setFiatColumnVisible(TreeTableColumn<Entry, ?> fiatCol, boolean show) {
+        if(show != fiatCol.isVisible()) {
+            //The other columns make room in proportion to their widths and take it up again in the same proportion, so that each returns to the width it had
+            List<TreeTableColumn<Entry, ?>> otherCols = getColumns().stream().filter(column -> column != fiatCol).toList();
+            double otherWidths = otherCols.stream().mapToDouble(TreeTableColumn::getWidth).sum();
+            double scale = (otherWidths + (show ? -fiatCol.getWidth() : fiatCol.getWidth())) / otherWidths;
+            otherCols.forEach(column -> column.setPrefWidth(column.getWidth() * scale));
+            fiatCol.setVisible(show);
+        }
     }
 
     protected void setupColumnSort(int defaultColumnIndex, TreeTableColumn.SortType defaultSortType) {

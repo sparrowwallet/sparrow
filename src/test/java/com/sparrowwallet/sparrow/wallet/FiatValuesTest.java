@@ -1,8 +1,17 @@
 package com.sparrowwallet.sparrow.wallet;
 
+import com.sparrowwallet.drongo.KeyPurpose;
+import com.sparrowwallet.drongo.bip47.PaymentCode;
+import com.sparrowwallet.drongo.policy.Policy;
+import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
+import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.FiatRate;
+import com.sparrowwallet.drongo.wallet.Keystore;
+import com.sparrowwallet.drongo.wallet.StandardAccount;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.CurrencyRate;
@@ -18,6 +27,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -30,6 +40,7 @@ import java.util.Collections;
 import java.util.Currency;
 import java.util.Date;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -659,5 +670,240 @@ public class FiatValuesTest {
             Config.get().setFiatCurrency(null);
             Config.get().setExchangeSource(null);
         }
+    }
+
+    private static final long BTC = 100_000_000L;
+
+    private static Wallet coinWallet() throws Exception {
+        DeterministicSeed seed = new DeterministicSeed("absent essay fox snake vast pumpkin height crouch silent bulb excuse razor", "", 0, DeterministicSeed.Type.BIP39);
+        Wallet wallet = new Wallet("coins");
+        wallet.setPolicyType(PolicyType.SINGLE_HD);
+        wallet.setScriptType(ScriptType.P2WPKH);
+        wallet.getKeystores().add(Keystore.fromSeed(seed, PolicyType.SINGLE_HD, wallet.getScriptType().getDefaultDerivation()));
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, wallet.getKeystores(), null));
+        Assertions.assertTrue(wallet.isValid());
+
+        return wallet;
+    }
+
+    private static Sha256Hash txid(int id) {
+        return Sha256Hash.of(ByteBuffer.allocate(4).putInt(id).array());
+    }
+
+    /**
+     * Adds a coin of the wallet created by the transaction of the given id, which is unconfirmed where it has no date.
+     */
+    private static BlockTransactionHashIndex coin(Wallet wallet, int id, int index, long value, String date) {
+        return coin(wallet, id, date == null ? 0 : 850000 + id, index, value, date);
+    }
+
+    private static BlockTransactionHashIndex coin(Wallet wallet, int id, int height, int index, long value, String date) {
+        BlockTransactionHashIndex txo = new BlockTransactionHashIndex(txid(id), height, date == null ? null : Date.from(Instant.parse(date)), null, index, value);
+        wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator().next().getTransactionOutputs().add(txo);
+        return txo;
+    }
+
+    private static void spend(int id, String date, BlockTransactionHashIndex... coins) {
+        spend(id, date == null ? 0 : 850000 + id, date, coins);
+    }
+
+    private static void spend(int id, int height, String date, BlockTransactionHashIndex... coins) {
+        Date confirmed = date == null ? null : Date.from(Instant.parse(date));
+        for(int i = 0; i < coins.length; i++) {
+            coins[i].setSpentBy(new BlockTransactionHashIndex(txid(id), height, confirmed, null, i, coins[i].getValue()));
+        }
+    }
+
+    private static void setRate(Wallet wallet, int id, String rate) {
+        wallet.setFiatRate(txid(id), USD, new FiatRate(new BigDecimal(rate), FiatRate.Source.USER));
+    }
+
+    private static void assertAcquisitionRate(String rate, boolean received, boolean carried, FiatValues.AcquisitionRate acquisitionRate) {
+        Assertions.assertNotNull(acquisitionRate);
+        Assertions.assertEquals(0, new BigDecimal(rate).compareTo(acquisitionRate.rate()), acquisitionRate.rate().toPlainString());
+        Assertions.assertEquals(received, acquisitionRate.transactionRate() != null);
+        Assertions.assertEquals(carried, acquisitionRate.carried());
+    }
+
+    /**
+     * Change is not bought on the day it is made. 1 BTC bought at 10,000 of which 0.1 is spent at 50,000 leaves 0.9 that cost 9,000, and not 45,000.
+     */
+    @Test
+    public void costBasisOfChangeIsThatOfTheCoinsItIsTheChangeOf() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex received = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "10000");
+        BlockTransactionHashIndex change = coin(wallet, 2, 1, 90_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+        setRate(wallet, 2, "50000");
+        //The whole of a coin returned to the wallet, as by a mix with the coins of others, and what is left of it after that
+        BlockTransactionHashIndex mixed = coin(wallet, 3, 4, 90_000_000L, "2026-11-03T12:00:00Z");
+        spend(3, "2026-11-03T12:00:00Z", change);
+        BlockTransactionHashIndex remainder = coin(wallet, 4, 0, 12_345_678L, null);
+        spend(4, null, mixed);
+
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(4, acquisitionRates.size());
+        assertAcquisitionRate("10000", true, false, acquisitionRates.get(txid(1)));
+        Assertions.assertEquals(FiatRate.Source.USER, acquisitionRates.get(txid(1)).transactionRate().source());
+        assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(2)));
+        assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(3)));
+        assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(4)));
+        Assertions.assertEquals(new BigDecimal("9000.00"), FiatValues.getValue(acquisitionRates.get(change.getHash()).rate(), change.getValue(), USD));
+        Assertions.assertEquals(new BigDecimal("1234.57"), FiatValues.getValue(acquisitionRates.get(remainder.getHash()).rate(), remainder.getValue(), USD));
+    }
+
+    @Test
+    public void costBasisOfCoinsSpentTogetherIsSharedByTheCoinsReturnedInProportionToTheirAmounts() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex first = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        BlockTransactionHashIndex second = coin(wallet, 1, 1, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "10000");
+        BlockTransactionHashIndex third = coin(wallet, 2, 0, 2 * BTC, "2026-11-02T12:00:00Z");
+        setRate(wallet, 2, "20000.5");
+        //4 BTC that cost 60,001 are spent, of which 3 BTC return as two coins
+        BlockTransactionHashIndex larger = coin(wallet, 3, 0, 2 * BTC, "2026-11-03T12:00:00Z");
+        BlockTransactionHashIndex smaller = coin(wallet, 3, 2, BTC, "2026-11-03T12:00:00Z");
+        spend(3, "2026-11-03T12:00:00Z", first, second, third);
+        setRate(wallet, 3, "99999");
+
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        assertAcquisitionRate("15000.25", false, true, acquisitionRates.get(txid(3)));
+        Assertions.assertEquals(new BigDecimal("30000.50"), FiatValues.getValue(acquisitionRates.get(larger.getHash()).rate(), larger.getValue(), USD));
+        Assertions.assertEquals(new BigDecimal("15000.25"), FiatValues.getValue(acquisitionRates.get(smaller.getHash()).rate(), smaller.getValue(), USD));
+    }
+
+    /**
+     * A transaction that another party has added inputs to can return more to the wallet than it spent of the wallet's, as it does where the wallet is paid by a payjoin.
+     */
+    @Test
+    public void amountReturnedInExcessOfTheCoinsSpentIsAcquiredAtTheRateOfTheTransaction() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex received = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "10000");
+        BlockTransactionHashIndex paid = coin(wallet, 2, 0, 150_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+
+        //Without a rate for the transaction there is none for the part received in it
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(Set.of(txid(1)), acquisitionRates.keySet());
+
+        //1 BTC that cost 10,000 and 0.5 BTC at 50,000
+        setRate(wallet, 2, "50000");
+        acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        assertAcquisitionRate("23333.33333333333333333333333333333", true, true, acquisitionRates.get(txid(2)));
+        Assertions.assertEquals(new BigDecimal("35000.00"), FiatValues.getValue(acquisitionRates.get(paid.getHash()).rate(), paid.getValue(), USD));
+    }
+
+    @Test
+    public void coinHasNoCostBasisWhereARateItFollowsFromIsNotKnownAndOneOfNothingWhereThatRateIsNothing() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        BlockTransactionHashIndex unknown = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        BlockTransactionHashIndex known = coin(wallet, 2, 0, BTC, "2026-11-02T12:00:00Z");
+        setRate(wallet, 2, "20000");
+        BlockTransactionHashIndex gift = coin(wallet, 3, 0, BTC, "2026-11-02T12:00:00Z");
+        setRate(wallet, 3, "0");
+        BlockTransactionHashIndex unknownChange = coin(wallet, 4, 0, 50_000_000L, "2026-11-03T12:00:00Z");
+        spend(4, "2026-11-03T12:00:00Z", unknown);
+        setRate(wallet, 4, "40000");
+        coin(wallet, 5, 0, BTC, "2026-11-04T12:00:00Z");
+        spend(5, "2026-11-04T12:00:00Z", unknownChange, known);
+        setRate(wallet, 5, "40000");
+        BlockTransactionHashIndex giftChange = coin(wallet, 6, 0, 50_000_000L, "2026-11-04T12:00:00Z");
+        spend(6, "2026-11-04T12:00:00Z", gift);
+
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(Set.of(txid(2), txid(3), txid(6)), acquisitionRates.keySet());
+        Assertions.assertEquals(new BigDecimal("0.00"), FiatValues.getValue(acquisitionRates.get(giftChange.getHash()).rate(), giftChange.getValue(), USD));
+
+        //The rate entered for the transaction the coin was received in gives every coin that follows from it a cost basis
+        setRate(wallet, 1, "10000");
+        acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(6, acquisitionRates.size());
+        assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(4)));
+        assertAcquisitionRate("16666.66666666666666666666666666667", false, true, acquisitionRates.get(txid(5)));
+    }
+
+    @Test
+    public void coinIsAcquiredAtTheDailyRateOfTheDayItWasReceivedOrTheCurrentRateWhereNoRateIsStoredForItsTransaction() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> new CurrencyRate(USD, 48000.25));
+        Wallet wallet = coinWallet();
+        coin(wallet, 1, 0, BTC, "2026-12-07T12:00:00Z");
+        BlockTransactionHashIndex unconfirmed = coin(wallet, 2, 0, BTC, null);
+        coin(wallet, 3, 0, BTC, null);
+        spend(3, null, unconfirmed);
+
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+        Assertions.assertEquals(new FiatValues.AcquisitionRate(new BigDecimal("46000.0"), DAILY_RATE_7TH, false), acquisitionRates.get(txid(1)));
+        FiatValues.Rate currentRate = new FiatValues.Rate(new BigDecimal("48000.25"), null, null);
+        Assertions.assertEquals(new FiatValues.AcquisitionRate(new BigDecimal("48000.25"), currentRate, false), acquisitionRates.get(txid(2)));
+        assertAcquisitionRate("48000.25", false, true, acquisitionRates.get(txid(3)));
+
+        Assertions.assertEquals(Map.of(), fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, EUR));
+    }
+
+    /**
+     * The accounts of a wallet file are one wallet to its owner, and a transfer from one to another is neither a sale of the coins nor a purchase of them.
+     */
+    @Test
+    public void costBasisIsCarriedBetweenTheAccountsAndNestedWalletsOfAWalletFile() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet master = coinWallet();
+        Wallet account = master.addChildWallet(StandardAccount.ACCOUNT_1);
+        Wallet otherAccount = master.addChildWallet(StandardAccount.ACCOUNT_2);
+        BlockTransactionHashIndex received = coin(master, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(master, 1, "10000");
+        BlockTransactionHashIndex transferred = coin(account, 2, 0, 60_000_000L, "2026-11-02T12:00:00Z");
+        BlockTransactionHashIndex change = coin(master, 2, 1, 39_000_000L, "2026-11-02T12:00:00Z");
+        spend(2, "2026-11-02T12:00:00Z", received);
+        setRate(account, 2, "50000");
+        BlockTransactionHashIndex returned = coin(otherAccount, 3, 0, 99_000_000L, "2026-11-03T12:00:00Z");
+        spend(3, "2026-11-03T12:00:00Z", transferred, change);
+
+        //A coin received to a payment code of the wallet is spent with one of an account, and both are returned to another account
+        PaymentCode paymentCode = new PaymentCode("PM8TJS2JxQ5ztXUpBBRnpTbcUXbUHy2T1abfrb3KkAAtMEGNbey4oumH7Hc578WgQJhPjBxteQ5GHHToTYHE3A1w6p7tU6KSoFmWBVbFGjKPisZDbP97");
+        Wallet nested = master.addChildWallet(paymentCode, ScriptType.P2WPKH, "Nested");
+        Assertions.assertTrue(nested.isNested());
+        BlockTransactionHashIndex paid = coin(nested, 4, 0, BTC, "2026-11-04T12:00:00Z");
+        setRate(master, 4, "30000");
+        BlockTransactionHashIndex combined = coin(account, 5, 0, 150_000_000L, "2026-11-05T12:00:00Z");
+        spend(5, "2026-11-05T12:00:00Z", returned, paid);
+
+        for(Wallet wallet : new Wallet[] {master, account, otherAccount, nested}) {
+            Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD);
+            Assertions.assertEquals(5, acquisitionRates.size(), wallet.getName());
+            assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(2)));
+            assertAcquisitionRate("10000", false, true, acquisitionRates.get(txid(3)));
+            assertAcquisitionRate("30000", true, false, acquisitionRates.get(txid(4)));
+            Assertions.assertEquals(new BigDecimal("9900.00"), FiatValues.getValue(acquisitionRates.get(returned.getHash()).rate(), returned.getValue(), USD));
+            //1.99 BTC that cost 39,900, of which 1.5 BTC return
+            Assertions.assertEquals(new BigDecimal("30075.38"), FiatValues.getValue(acquisitionRates.get(combined.getHash()).rate(), combined.getValue(), USD));
+        }
+    }
+
+    @Test
+    public void costBasisFollowsAChainOfTransactionsOfAnyLength() throws Exception {
+        FiatValues fiatValues = new FiatValues(rateCache(), () -> null);
+        Wallet wallet = coinWallet();
+        int length = 30000;
+        BlockTransactionHashIndex coin = coin(wallet, 1, 0, BTC, "2026-11-01T12:00:00Z");
+        setRate(wallet, 1, "12345.67891234");
+        //The coins of a wallet are in the order of their heights, so heights that fall along the chain have it followed back from its end
+        BlockTransactionHashIndex[] coins = new BlockTransactionHashIndex[length + 1];
+        coins[1] = coin;
+        for(int id = 2; id <= length; id++) {
+            coins[id] = coin(wallet, id, 850000 - id, 0, BTC - id, "2026-11-01T12:00:00Z");
+            spend(id, 850000 - id, "2026-11-01T12:00:00Z", coins[id - 1]);
+        }
+        Assertions.assertEquals(txid(length), wallet.getWalletTxos().keySet().iterator().next().getHash());
+
+        Map<Sha256Hash, FiatValues.AcquisitionRate> acquisitionRates = Assertions.assertTimeoutPreemptively(Duration.ofSeconds(30),
+                () -> fiatValues.getAcquisitionRates(wallet, ExchangeSource.COINGECKO, USD));
+        Assertions.assertEquals(length, acquisitionRates.size());
+        assertAcquisitionRate("12345.67891234", false, true, acquisitionRates.get(txid(length)));
     }
 }

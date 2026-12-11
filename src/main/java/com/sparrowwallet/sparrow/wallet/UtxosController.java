@@ -187,7 +187,19 @@ public class UtxosController extends WalletFormController implements Initializab
         if(file != null) {
             try(FileOutputStream outputStream = new FileOutputStream(file)) {
                 CsvWriter writer = new CsvWriter(outputStream, ',', StandardCharsets.UTF_8);
-                writer.writeRecord(new String[] {"Date (UTC)", "Output", "Address", "Label", "Value (" + utxosTable.getBitcoinUnit().getLabel() + ")"});
+                //The cost basis is that of the table, whether or not the table shows it
+                Currency fiatCurrency = utxosTable.getFiatCurrency();
+                writer.write("Date (UTC)");
+                writer.write("Output");
+                writer.write("Address");
+                writer.write("Label");
+                writer.write("Value (" + utxosTable.getBitcoinUnit().getLabel() + ")");
+                if(fiatCurrency != null) {
+                    writer.write("Cost Basis (" + fiatCurrency.getCurrencyCode() + ")");
+                }
+                writer.endRecord();
+
+                UnitFormat format = Config.get().getUnitFormat() == null ? UnitFormat.DOT : Config.get().getUnitFormat();
                 for(Entry entry : getWalletForm().getWalletUtxosEntry().getChildren()) {
                     UtxoEntry utxoEntry = (UtxoEntry)entry;
                     writer.write(utxoEntry.getBlockTransaction().getDate() == null ? "Unconfirmed" : WalletTransactions.DATE_FORMAT.format(utxoEntry.getBlockTransaction().getDate()));
@@ -195,7 +207,17 @@ public class UtxosController extends WalletFormController implements Initializab
                     writer.write(utxoEntry.getAddress().getAddress());
                     writer.write(utxoEntry.getLabel());
                     writer.write(getCoinValue(utxoEntry.getValue()));
+                    if(fiatCurrency != null) {
+                        UtxosTreeTable.CostBasis costBasis = utxosTable.getCostBasis(utxoEntry);
+                        writer.write(costBasis == null ? "" : format.tableFormatCurrencyValue(costBasis.value()));
+                    }
                     writer.endRecord();
+                }
+
+                if(fiatCurrency != null) {
+                    writer.endRecord();
+                    writer.writeComment(" The " + fiatCurrency.getCurrencyCode() + " cost basis of a UTXO follows from the historical values of the transactions it came from," +
+                            " and should only be considered as approximate.");
                 }
                 writer.close();
             } catch(IOException e) {
@@ -250,6 +272,32 @@ public class UtxosController extends WalletFormController implements Initializab
             updateFields(walletUtxosEntry);
             utxosTable.updateHistory();
             utxosChart.update(walletUtxosEntry);
+        } else if(getMasterWallet(event.getWallet()) == getMasterWallet(walletForm.getWallet())) {
+            //The cost basis of a coin of this account can follow from the coins of another account of the wallet
+            utxosTable.updateFiatValues();
+        }
+    }
+
+    private static Wallet getMasterWallet(Wallet wallet) {
+        Wallet accountWallet = wallet.resolveMasterWallet();
+        return accountWallet.isMasterWallet() ? accountWallet : accountWallet.getMasterWallet();
+    }
+
+    @Subscribe
+    public void showHistoricalFiatValues(ShowHistoricalFiatValuesEvent event) {
+        utxosTable.updateFiatValues();
+    }
+
+    @Subscribe
+    public void historicalRatesUpdated(HistoricalRatesUpdatedEvent event) {
+        utxosTable.updateFiatValues();
+    }
+
+    @Subscribe
+    public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
+        //The rates stored for the transactions of an account or a nested wallet are those of its master wallet
+        if(event.getWallet() == getMasterWallet(getWalletForm().getWallet())) {
+            utxosTable.updateFiatValues();
         }
     }
 
@@ -346,11 +394,14 @@ public class UtxosController extends WalletFormController implements Initializab
             fiatMempoolBalance.setCurrency(null);
             fiatMempoolBalance.setBtcRate(0.0);
         }
+
+        utxosTable.updateFiatValues();
     }
 
     @Subscribe
     public void exchangeRatesUpdated(ExchangeRatesUpdatedEvent event) {
         setFiatBalance(fiatBalance, event.getCurrencyRate(), getWalletForm().getWalletUtxosEntry().getBalance());
         setFiatBalance(fiatMempoolBalance, event.getCurrencyRate(), getWalletForm().getWalletUtxosEntry().getMempoolBalance());
+        utxosTable.setCurrentRate(event.getCurrencyRate());
     }
 }
