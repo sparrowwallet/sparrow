@@ -5,6 +5,7 @@ import com.sparrowwallet.drongo.address.Address;
 import com.sparrowwallet.drongo.crypto.ChildNumber;
 import com.sparrowwallet.drongo.crypto.ECDSASignature;
 import com.sparrowwallet.drongo.crypto.ECKey;
+import com.sparrowwallet.drongo.crypto.SchnorrSignature;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.*;
 import com.sparrowwallet.drongo.psbt.PSBT;
@@ -76,7 +77,6 @@ public class KeycardApi extends CardApi {
         if(!cardStatus.hasMasterKey()) {
             try {
                 this.authenticate();
-                this.cardProtocol.autoUnpair();
                 this.cardProtocol.loadKey(seedBytes).checkOK();
             } catch(IOException | APDUException e) {
                 throw new CardException(e);
@@ -104,6 +104,12 @@ public class KeycardApi extends CardApi {
     }
 
     void authenticate() throws IOException, APDUException, CardAuthorizationException {
+        if(getStatus().isSecureChannelV2()) {
+            this.cardProtocol.autoOpenSecureChannel();
+            this.cardProtocol.verifyPIN(pin).checkAuthOK();
+            return;
+        }
+
         this.cardProtocol.autoPair("KeycardDefaultPairing");
         this.cardProtocol.autoOpenSecureChannel();
         this.cardProtocol.verifyPIN(pin).checkAuthOK();
@@ -191,6 +197,20 @@ public class KeycardApi extends CardApi {
         return Base58.encodeChecked(xpubByte);
     }
 
+    /**
+     * The fingerprint of the master key.
+     *
+     * @return the fingerprint as hex
+     * @throws IOException communication error
+     * @throws APDUException unexpected card response
+     */
+    private String cardMasterKeyFingerprint() throws IOException, APDUException {
+        APDUResponse rapdu = this.cardProtocol.exportKey("m", false, KeycardCommandSet.EXPORT_KEY_P2_PUBLIC_ONLY).checkOK();
+        BIP32KeyPair masterKey = BIP32KeyPair.fromTLV(rapdu.getData());
+
+        return Utils.bytesToHex(Arrays.copyOfRange(Utils.sha256hash160(compressedPub(masterKey.getPublicKey())), 0, 4));
+    }
+
     /*
      * Keycard derives BIP32 keys based on the fullPath (from masterseed to leaf), not the partial path from a given xpub.
      * the basePath (from masterseed to xpub) is only provided in Keycard.java:getKeystore(String pin, List<ChildNumber> derivation, StringProperty messageProperty)
@@ -203,18 +223,16 @@ public class KeycardApi extends CardApi {
         ExtendedKey.Header xtype = Network.get().getXpubHeader();
 
         String xpub;
-        String masterXpub;
+        String masterFingerprint;
         try {
             this.authenticate();
             xpub = this.cardBip32GetXpub(keyDerivationString, xtype);
-            masterXpub = this.cardBip32GetXpub("m", xtype);
+            masterFingerprint = this.cardMasterKeyFingerprint();
         } catch(IOException | APDUException e) {
             throw new CardException(e);
         }
 
         ExtendedKey extendedKey = ExtendedKey.fromDescriptor(xpub);
-        ExtendedKey masterExtendedKey = ExtendedKey.fromDescriptor(masterXpub);
-        String masterFingerprint = Utils.bytesToHex(masterExtendedKey.getKey().getFingerprint());
         KeyDerivation keyDerivation = new KeyDerivation(masterFingerprint, keyDerivationString, true);
 
         Keystore keystore = new Keystore();
@@ -388,8 +406,14 @@ public class KeycardApi extends CardApi {
                     ECDSASignature ecdsaSig = new ECDSASignature(new BigInteger(1, sig.getR()), new BigInteger(1, sig.getS())).toCanonicalised();
 
                     return new TransactionSignature(ecdsaSig, sigHash);
+                } else if(signatureType == TransactionSignature.Type.SCHNORR) {
+                    byte[] tweak = Utils.taggedHash("TapTweak", signingNode.getPubKey().getPubKeyXCoord());
+                    APDUResponse rapdu = cardProtocol.signWithPath(hash.getBytes(), fullPath, KeycardCommandSet.SIGN_P2_BIP340_SCHNORR, false, tweak).checkOK();
+                    SchnorrSignature sig = RecoverableSignature.fromSchnorrResponse(rapdu.getData());
+
+                    return new TransactionSignature(sig, sigHash);
                 } else {
-                    throw new CardException(WalletModel.KEYCARD.toDisplayString() + " cannot sign Taproot transactions");
+                    throw new CardException(WalletModel.KEYCARD.toDisplayString() + " cannot sign transactions with " + signatureType + " signatures");
                 }
             } catch(Exception e) {
                 throw new RuntimeException(e);

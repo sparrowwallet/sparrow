@@ -12,12 +12,15 @@ public class ApplicationInfo {
     private byte freePairingSlots;
     private byte[] keyUID;
     private byte capabilities;
+    private byte appStatus;
+    private byte[] certData;
 
     public static final byte TLV_APPLICATION_INFO_TEMPLATE = (byte) 0xA4;
     public static final byte TLV_PUB_KEY = (byte) 0x80;
     public static final byte TLV_UID = (byte) 0x8F;
     public static final byte TLV_KEY_UID = (byte) 0x8E;
     public static final byte TLV_CAPABILITIES = (byte) 0x8D;
+    public static final byte TLV_STATUS = (byte) 0x8C;
 
     static final byte CAPABILITY_SECURE_CHANNEL = (byte) 0x01;
     static final byte CAPABILITY_KEY_MANAGEMENT = (byte) 0x02;
@@ -26,6 +29,11 @@ public class ApplicationInfo {
     static final byte CAPABILITY_FACTORY_RESET = (byte) 0x10;
 
     static final byte CAPABILITIES_ALL = CAPABILITY_SECURE_CHANNEL | CAPABILITY_KEY_MANAGEMENT | CAPABILITY_CREDENTIALS_MANAGEMENT | CAPABILITY_NDEF | CAPABILITY_FACTORY_RESET;
+
+    static final byte APP_STATUS_INITIALIZED = 0x10;
+    static final byte APP_STATUS_LEE_MODE = 0x20;
+
+    static final short SECURE_CHANNEL_V2_VERSION = 0x0400;
 
     /**
      * Constructs an object by parsing the TLV data.
@@ -36,10 +44,7 @@ public class ApplicationInfo {
     public ApplicationInfo(byte[] tlvData) throws IllegalArgumentException {
         TinyBERTLV tlv = new TinyBERTLV(tlvData);
 
-        int topTag = tlv.readTag();
-        tlv.unreadLastTag();
-
-        if(topTag == TLV_PUB_KEY) {
+        if(tlv.nextTagIs(TLV_PUB_KEY)) {
             secureChannelPubKey = tlv.readPrimitive(TLV_PUB_KEY);
             initializedCard = false;
             capabilities = CAPABILITY_CREDENTIALS_MANAGEMENT;
@@ -52,20 +57,40 @@ public class ApplicationInfo {
         }
 
         tlv.enterConstructed(TLV_APPLICATION_INFO_TEMPLATE);
-        instanceUID = tlv.readPrimitive(TLV_UID);
-        secureChannelPubKey = tlv.readPrimitive(TLV_PUB_KEY);
+
+        if(tlv.nextTagIs(TLV_UID)) { //removed in version 4
+            instanceUID = tlv.readPrimitive(TLV_UID);
+        }
+
+        if(tlv.nextTagIs(TLV_PUB_KEY)) { //removed in version 4
+            secureChannelPubKey = tlv.readPrimitive(TLV_PUB_KEY);
+        }
+
         appVersion = (short) tlv.readInt();
-        freePairingSlots = (byte) tlv.readInt();
+
+        if(tlv.nextTagIs(TLV_STATUS)) { //introduced in version 4
+            appStatus = tlv.readPrimitive(TLV_STATUS)[0];
+            initializedCard = (appStatus & APP_STATUS_INITIALIZED) == APP_STATUS_INITIALIZED;
+        } else {
+            appStatus = APP_STATUS_INITIALIZED;
+            initializedCard = true;
+        }
+
+        if(tlv.nextTagIs(TinyBERTLV.TLV_INT)) { //removed in version 4, where pairing is gone
+            freePairingSlots = (byte) tlv.readInt();
+        }
+
         keyUID = tlv.readPrimitive(TLV_KEY_UID);
 
-        if(tlv.readTag() != TinyBERTLV.END_OF_TLV) {
-            tlv.unreadLastTag();
+        if(tlv.nextTagIs(TLV_CAPABILITIES)) {
             capabilities = tlv.readPrimitive(TLV_CAPABILITIES)[0];
         } else {
             capabilities = CAPABILITIES_ALL;
         }
 
-        initializedCard = true;
+        if(tlv.nextTagIs(Certificate.TLV_CERT)) { //introduced in version 4
+            certData = tlv.readPrimitive(Certificate.TLV_CERT);
+        }
     }
 
     /**
@@ -203,5 +228,47 @@ public class ApplicationInfo {
      */
     public boolean hasFactoryResetCapability() {
         return (capabilities & CAPABILITY_FACTORY_RESET) == CAPABILITY_FACTORY_RESET;
+    }
+
+    /**
+     * Returns true if the card has LEE keys loaded, which requires applet version 4 or later.
+     *
+     * @return true or false
+     */
+    public boolean isLEEMode() {
+        return (appStatus & APP_STATUS_LEE_MODE) == APP_STATUS_LEE_MODE;
+    }
+
+    /**
+     * Returns the number of remaining PIN retries, which requires applet version 4 or later.
+     *
+     * @return the remaining PIN retries, or -1 if the card does not report them
+     */
+    public byte getPINRetries() {
+        if(!isSecureChannelV2()) {
+            return -1;
+        }
+
+        return (byte) (appStatus & 0x0f);
+    }
+
+    /**
+     * Returns true if the card expects the version 2 secure channel, which replaced pairing with a key exchange
+     * authenticated by the card identity certificate. This requires applet version 4 or later.
+     *
+     * @return true or false
+     */
+    public boolean isSecureChannelV2() {
+        return appVersion >= SECURE_CHANNEL_V2_VERSION;
+    }
+
+    /**
+     * The raw identity certificate of the card, which requires applet version 4 or later. Used to authenticate the
+     * secure channel.
+     *
+     * @return the certificate data, or null if the card did not provide one
+     */
+    public byte[] getCertData() {
+        return certData;
     }
 }

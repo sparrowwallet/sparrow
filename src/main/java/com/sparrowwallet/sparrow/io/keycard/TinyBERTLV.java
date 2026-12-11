@@ -162,6 +162,22 @@ public class TinyBERTLV {
     }
 
     /**
+     * Peeks at the next tag without consuming it.
+     *
+     * @param expectedTag the tag to look for
+     * @return true if the next tag is the given one, false otherwise (including at the end of the TLV)
+     */
+    public boolean nextTagIs(int expectedTag) {
+        int nextTag = readTag();
+
+        if(nextTag != END_OF_TLV) {
+            unreadLastTag();
+        }
+
+        return nextTag == expectedTag;
+    }
+
+    /**
      * Reads the next tag. The current implementation only reads tags on one byte. Can be extended if needed.
      *
      * @return the tag
