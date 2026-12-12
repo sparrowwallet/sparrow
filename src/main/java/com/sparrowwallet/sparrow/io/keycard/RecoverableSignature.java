@@ -2,6 +2,7 @@ package com.sparrowwallet.sparrow.io.keycard;
 
 import com.sparrowwallet.drongo.crypto.ECDSASignature;
 import com.sparrowwallet.drongo.crypto.ECKey;
+import com.sparrowwallet.drongo.crypto.SchnorrSignature;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 
 import java.math.BigInteger;
@@ -19,6 +20,7 @@ public class RecoverableSignature {
 
     public static final byte TLV_SIGNATURE_TEMPLATE = (byte) 0xA0;
     public static final byte TLV_RAW_SIGNATURE = (byte) 0x80;
+    public static final byte TLV_SCHNORR_SIGNATURE = (byte) 0x88;
     public static final byte TLV_ECDSA_TEMPLATE = (byte) 0x30;
 
     /**
@@ -91,6 +93,20 @@ public class RecoverableSignature {
         } else {
             return signedInt;
         }
+    }
+
+    /**
+     * Reads the response to a BIP340 schnorr signature. The public key the card sends with the signature is the key it
+     * derived for the requested path, not the tweaked key which signed, so it cannot be recovered from r and s.
+     *
+     * @param tlvData the signature as returned from the card
+     * @return the signature
+     */
+    public static SchnorrSignature fromSchnorrResponse(byte[] tlvData) {
+        TinyBERTLV tlv = new TinyBERTLV(tlvData);
+        tlv.enterConstructed(TLV_SIGNATURE_TEMPLATE);
+        tlv.readPrimitive(ApplicationInfo.TLV_PUB_KEY);
+        return SchnorrSignature.decode(tlv.readPrimitive(TLV_SCHNORR_SIGNATURE));
     }
 
     /**
