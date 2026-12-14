@@ -112,7 +112,8 @@ public class InputsController extends TransactionFormController implements Initi
 
         int foundSigs = 0;
         for(TransactionInput input : inputsForm.getTransaction().getInputs()) {
-            if(input.hasWitness()) {
+            //Every input has a witness where any input of the transaction has one, empty for a non-witness input which has its signatures in the scriptSig
+            if(input.hasWitness() && input.getWitness().getPushCount() > 0) {
                 foundSigs += input.getWitness().getSignatures().size();
             } else {
                 foundSigs += input.getScriptSig().getSignatures().size();

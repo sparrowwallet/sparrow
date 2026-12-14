@@ -20,6 +20,7 @@ import com.sparrowwallet.hummingbird.registry.URHDKey;
 import com.sparrowwallet.hummingbird.registry.UROutputDescriptor;
 import com.sparrowwallet.sparrow.wallet.SettingsController;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -213,5 +214,10 @@ public class UROutputDescriptorTest extends IoTest {
 
         assertURHDKey(keystore, scanKey, expectedScanPath);
         assertURHDKey(keystore, spendKey, expectedSpendPath);
+    }
+
+    @AfterEach
+    public void tearDown() throws Exception {
+        Network.set(null);
     }
 }

@@ -5,6 +5,7 @@ import com.google.common.net.HostAndPort;
 import com.github.arteam.simplejsonrpc.client.Transport;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.Utils;
+import com.sparrowwallet.drongo.bip47.PaymentCode;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
@@ -99,6 +100,36 @@ public class UnconfirmedSpendTest {
 
         assertTrue(holds(nodeTransactionMap, spend));
         assertTrue(wallet.getTransactions().containsKey(spend.getTxId()));
+    }
+
+    @Test
+    public void keepsASignedSpendOfMixedScriptTypes() throws Exception {
+        PaymentCode payer = new PaymentCode("PM8TJTLJbPRGxSbc8EJi42Wrr6QbNSaSSVJ5Y3E4pbCYiTHUskHg13935Ubb7q8tx9GVbh2UuRnBc3WSyJHhUrw8KhprKnn9eDznYGieTzFcwQRya4GA");
+
+        //An output of a payment code wallet of each script type spent beside one of the wallet's own, a P2PKH input having an empty witness where the other input has one
+        for(ScriptType scriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+            for(ScriptType nestedScriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+                Wallet wallet = signingWallet(scriptType);
+                Wallet nestedWallet = wallet.addChildWallet(payer, nestedScriptType, "payer");
+                nestedWallet.setStoredBlockHeight(FUNDING_HEIGHT + 6);
+                nestedWallet.getNode(KeyPurpose.RECEIVE).fillToIndex(0);
+                fund(wallet);
+                fund(nestedWallet);
+                Transaction spend = new Transaction(signedSpend(wallet, 1_500_000L).bitcoinSerialize());
+                Transaction altered = alterOutputs(spend);
+                assertEquals(2, spend.getInputs().size());
+
+                //Both wallets are notified of the spend, and each checks the inputs that are its own
+                for(Wallet notified : List.of(wallet, nestedWallet)) {
+                    ElectrumServer electrumServer = new ElectrumServer();
+                    Set<Sha256Hash> unsigned = electrumServer.getUnsignedTransactions(notified, Map.of(spend.getTxId(), spend), txid -> body(notified, txid));
+                    assertTrue(unsigned.isEmpty(), nestedScriptType + " input beside " + scriptType + " input must be kept");
+
+                    unsigned = electrumServer.getUnsignedTransactions(notified, Map.of(altered.getTxId(), altered), txid -> body(notified, txid));
+                    assertEquals(Set.of(altered.getTxId()), unsigned, nestedScriptType + " input beside " + scriptType + " input must be left out once the outputs change");
+                }
+            }
+        }
     }
 
     @Test
@@ -346,9 +377,13 @@ public class UnconfirmedSpendTest {
     }
 
     private static Transaction signedSpend(Wallet wallet) throws Exception {
+        return signedSpend(wallet, 500_000L);
+    }
+
+    private static Transaction signedSpend(Wallet wallet, long amount) throws Exception {
         WalletNode addressNode = wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator().next();
         TransactionParameters params = new TransactionParameters(List.of(new PriorityUtxoSelector(FUNDING_HEIGHT + 6)), Collections.emptyList(),
-                List.of(new Payment(wallet.getAddress(addressNode), "test", 500_000L, false)), Collections.emptyList(),
+                List.of(new Payment(wallet.getAddress(addressNode), "test", amount, false)), Collections.emptyList(),
                 Collections.emptySet(), 10.0d, 1.0d, 1.0d, null, FUNDING_HEIGHT + 6, false, false, true);
         PSBT psbt = wallet.createWalletTransaction(params).createPSBT();
         wallet.sign(psbt);

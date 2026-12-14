@@ -482,7 +482,8 @@ public class PayNymController {
                 WalletNode input0Node = unlinked.unlinkedNotifications.get(blockTransaction);
                 Keystore keystore = input0Node.getWallet().isNested() ? decryptedWallet.getChildWallet(input0Node.getWallet().getName()).getKeystores().get(0) : decryptedWallet.getKeystores().get(0);
                 ECKey input0Key = keystore.getKey(input0Node);
-                TransactionOutPoint input0Outpoint = PaymentCode.getDesignatedInput(blockTransaction.getTransaction()).getOutpoint();
+                //The designated input is the first, as when sending, and is the one input0Node was found by
+                TransactionOutPoint input0Outpoint = blockTransaction.getTransaction().getInputs().get(0).getOutpoint();
                 SecretPoint secretPoint = new SecretPoint(input0Key.getPrivKeyBytes(), externalPaymentCode.getNotificationKey().getPubKey());
                 byte[] blindingMask = PaymentCode.getMask(secretPoint.ECDHSecretAsBytes(), input0Outpoint.bitcoinSerialize());
                 byte[] blindedPaymentCode = PaymentCode.blind(getMasterWallet().getPaymentCode().getPayload(), blindingMask);

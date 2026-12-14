@@ -1353,6 +1353,10 @@ public class ElectrumServer {
             }
         }
 
+        fetchSpentTransactions(wallet, txids);
+    }
+
+    private void fetchSpentTransactions(Wallet wallet, Set<String> txids) throws ServerException {
         if(txids.isEmpty()) {
             return;
         }
@@ -1372,6 +1376,51 @@ public class ElectrumServer {
         } catch(ElectrumServerRpcException e) {
             throw new ServerException(e.getMessage(), e.getCause());
         }
+    }
+
+    /**
+     * Those of the given notification transactions that are not to be linked, since the public key their payment code is unblinded with is not shown to be
+     * the one they commit to. A key in a scriptSig is covered by the txid and needs nothing fetched. A key in a witness is not covered by the txid or by a
+     * proof of it, so the transactions spent by the inputs up to the designated one are fetched, which their txids do cover, for the key to be checked
+     * against the output it spends. Where they are not supplied the key cannot be checked, and the transaction is then linked only on a server of the
+     * user's own, which may not hold every transaction.
+     */
+    Set<Sha256Hash> getUncommittedNotifications(Wallet wallet, Collection<Transaction> notifications) throws ServerException {
+        if(!isVerifyingSignatures()) {
+            return Collections.emptySet();
+        }
+
+        Map<Sha256Hash, Set<Sha256Hash>> spentTxids = new LinkedHashMap<>();
+        for(Transaction notification : notifications) {
+            if(!PaymentCode.isDesignatedPubKeyCommitted(notification, spentTransactionsThisPass::get)) {
+                Set<Sha256Hash> txids = new LinkedHashSet<>();
+                TransactionInput designatedInput = PaymentCode.getDesignatedInput(notification);
+                for(TransactionInput txInput : notification.getInputs()) {
+                    txids.add(txInput.getOutpoint().getHash());
+                    if(txInput == designatedInput) {
+                        break;
+                    }
+                }
+                spentTxids.put(notification.getTxId(), txids);
+            }
+        }
+
+        fetchSpentTransactions(wallet, spentTxids.values().stream().flatMap(Set::stream).filter(txid -> !spentTransactionsThisPass.containsKey(txid))
+                .map(Sha256Hash::toString).collect(Collectors.toCollection(LinkedHashSet::new)));
+
+        Set<Sha256Hash> uncommitted = new LinkedHashSet<>();
+        for(Transaction notification : notifications) {
+            Set<Sha256Hash> txids = spentTxids.get(notification.getTxId());
+            if(txids != null && !PaymentCode.isDesignatedPubKeyCommitted(notification, spentTransactionsThisPass::get)) {
+                boolean supplied = spentTransactionsThisPass.keySet().containsAll(txids);
+                if((supplied || Config.get().getServerType() == ServerType.PUBLIC_ELECTRUM_SERVER) && uncommitted.add(notification.getTxId())) {
+                    log.warn("Not linking notification transaction " + notification.getTxId() + " as "
+                            + (supplied ? "its public key is not that of the output it spends" : "the transactions it spends were not supplied to check its public key"));
+                }
+            }
+        }
+
+        return uncommitted;
     }
 
     /**
@@ -3053,26 +3102,18 @@ public class ElectrumServer {
             }
         }
 
+        //What is fetched reaches the wallet further on, once the nodes of the payments in this batch exist for its signatures to be checked against
+        Map<Sha256Hash, BlockTransaction> fetched = new HashMap<>();
         if(!referencesToFetch.isEmpty()) {
             try {
                 //The second write boundary: these heights come from the subscription rather than from a history call, and reach the wallet just the same
                 Map<BlockTransactionHash, BlockHeader> proven = isVerifyingTransactions() ? verifySilentPaymentReferences(wallet, referencesToFetch) : Collections.emptyMap();
                 Map<Integer, BlockHeader> blockHeaderMap = getBlockHeaders(wallet, referencesToFetch.keySet());
-                Map<Sha256Hash, BlockTransaction> fetched = getTransactions(wallet, referencesToFetch, blockHeaderMap, proven);
+                fetched.putAll(getTransactions(wallet, referencesToFetch, blockHeaderMap, proven));
                 //A transaction the server did not supply, as where it has left the mempool since it was announced, reaches neither the batch nor the wallet,
                 //and is asked for again on the next refresh
                 fetched.values().removeIf(blkTx -> blkTx.equals(UNFETCHABLE_BLOCK_TRANSACTION));
-                if(isVerifyingSignatures()) {
-                    Function<Sha256Hash, Transaction> inputTransactions = txid -> {
-                        BlockTransaction blockTransaction = fetched.containsKey(txid) ? fetched.get(txid) : wallet.getWalletTransaction(txid);
-                        return blockTransaction == null ? null : blockTransaction.getTransaction();
-                    };
-                    Map<Sha256Hash, Transaction> unconfirmed = fetched.values().stream().filter(blkTx -> blkTx.getHeight() <= 0 && blkTx.getTransaction() != null)
-                            .collect(Collectors.toMap(BlockTransaction::getHash, BlockTransaction::getTransaction));
-                    fetched.keySet().removeAll(getUnsignedTransactions(wallet, unconfirmed, inputTransactions));
-                }
                 transactionMap.putAll(fetched);
-                wallet.updateTransactions(fetched);
             } finally {
                 postProofEvents(wallet);
             }
@@ -3130,6 +3171,33 @@ public class ElectrumServer {
             } catch(InvalidSilentPaymentException | IllegalArgumentException e) {
                 log.warn("Invalid silent payment tweak for tx " + txid + " — skipping", e);
             }
+        }
+
+        if(!fetched.isEmpty()) {
+            //A silent payment output is the wallet's only once its node exists, so the signatures of what was fetched are checked here, against every transaction
+            //of the batch. A transaction left out takes the nodes created above for its outputs with it, and a check that fails takes all of them, since
+            //nothing fetched has reached the wallet yet
+            if(isVerifyingSignatures()) {
+                Function<Sha256Hash, Transaction> inputTransactions = txid -> {
+                    BlockTransaction blockTransaction = transactionMap.containsKey(txid) ? transactionMap.get(txid) : wallet.getWalletTransaction(txid);
+                    return blockTransaction == null ? null : blockTransaction.getTransaction();
+                };
+                Map<Sha256Hash, Transaction> unconfirmed = fetched.values().stream().filter(blkTx -> blkTx.getHeight() <= 0 && blkTx.getTransaction() != null)
+                        .collect(Collectors.toMap(BlockTransaction::getHash, BlockTransaction::getTransaction));
+                Set<Sha256Hash> unsigned;
+                try {
+                    unsigned = getUnsignedTransactions(wallet, unconfirmed, inputTransactions);
+                } catch(ServerException | RuntimeException e) {
+                    removeNodesPaidBy(wallet, affectedNodes, transactionMap.keySet());
+                    throw e;
+                }
+
+                fetched.keySet().removeAll(unsigned);
+                transactionMap.keySet().removeAll(unsigned);
+                removeNodesPaidBy(wallet, affectedNodes, unsigned);
+            }
+
+            wallet.updateTransactions(fetched);
         }
 
         //Include wallet nodes whose UTXOs are spent by any tx newly introduced to the wallet by this
@@ -3194,6 +3262,25 @@ public class ElectrumServer {
 
     private static int nextIndex(WalletNode purposeNode) {
         return purposeNode.getChildren().isEmpty() ? 0 : purposeNode.getChildren().stream().mapToInt(WalletNode::getIndex).max().getAsInt() + 1;
+    }
+
+    /**
+     * Removes those of the nodes a batch has just created that hold an output of one of the given transactions, from the batch and from the wallet.
+     * The labels and status a node took on being created go back to the wallet, for the node to take if it is created again.
+     */
+    private static void removeNodesPaidBy(Wallet wallet, Set<WalletNode> newNodes, Set<Sha256Hash> txids) {
+        for(Iterator<WalletNode> iter = newNodes.iterator(); iter.hasNext(); ) {
+            WalletNode node = iter.next();
+            if(node.getTransactionOutputs().stream().anyMatch(txo -> txids.contains(txo.getHash()))) {
+                node.updateTransactionOutputs(wallet, Collections.emptySet());
+                if(node.getLabel() != null && !node.getLabel().isEmpty()) {
+                    wallet.getDetachedLabels().put(node.getAddress().toString(), node.getLabel());
+                }
+
+                wallet.getNode(node.getKeyPurpose()).getChildren().remove(node);
+                iter.remove();
+            }
+        }
     }
 
     private WalletNode createNodeForMatch(Wallet wallet, SilentPaymentScanMatch match, Map<Address, WalletNode> walletAddresses, KeyPurpose purpose, int newIndex) {
@@ -4675,12 +4762,26 @@ public class ElectrumServer {
 
                     List<Wallet> addedWallets = new ArrayList<>();
                     if(!nodeTransactionMap.isEmpty()) {
+                        //Only the notification transactions of senders not yet linked are checked, so that nothing is fetched for those that are
+                        List<Transaction> unlinked = new ArrayList<>();
+                        for(BlockTransactionHashIndex output : notificationNode.getTransactionOutputs()) {
+                            Transaction notification = notificationWallet.getTransactions().get(output.getHash()).getTransaction();
+                            try {
+                                if(getExistingChildWallet(PaymentCode.getPaymentCode(notification, notificationWallet.getKeystores().get(0))) == null) {
+                                    unlinked.add(notification);
+                                }
+                            } catch(InvalidPaymentCodeException e) {
+                                //Reported below
+                            }
+                        }
+                        Set<Sha256Hash> uncommitted = electrumServer.getUncommittedNotifications(notificationWallet, unlinked);
+
                         Set<PaymentCode> paymentCodes = new LinkedHashSet<>();
                         for(BlockTransactionHashIndex output : notificationNode.getTransactionOutputs()) {
                             BlockTransaction blkTx = notificationWallet.getTransactions().get(output.getHash());
                             try {
                                 PaymentCode paymentCode = PaymentCode.getPaymentCode(blkTx.getTransaction(), notificationWallet.getKeystores().get(0));
-                                if(paymentCodes.add(paymentCode)) {
+                                if(!uncommitted.contains(output.getHash()) && paymentCodes.add(paymentCode)) {
                                     if(getExistingChildWallet(paymentCode) == null) {
                                         PayNym payNym = Config.get().isUsePayNym() ? getPayNym(paymentCode) : null;
                                         List<ScriptType> scriptTypes = payNym == null || wallet.getScriptType() != ScriptType.P2PKH ? PayNym.getSegwitScriptTypes() : payNym.getScriptTypes();

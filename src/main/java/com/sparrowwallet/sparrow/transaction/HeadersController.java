@@ -1748,7 +1748,9 @@ public class HeadersController extends TransactionFormController implements Init
         boolean isSigned = true;
         ObservableMap<TransactionSignature, Keystore> signatureKeystoreMap = FXCollections.observableMap(new LinkedHashMap<>());
         for(TransactionInput txInput : headersForm.getTransaction().getInputs()) {
-            List<TransactionSignature> signatures = txInput.hasWitness() ? txInput.getWitness().getSignatures() : txInput.getScriptSig().getSignatures();
+            //Every input has a witness where any input of the transaction has one, empty for a non-witness input which has its signatures in the scriptSig
+            boolean witnessSigned = txInput.hasWitness() && txInput.getWitness().getPushCount() > 0;
+            List<TransactionSignature> signatures = witnessSigned ? txInput.getWitness().getSignatures() : txInput.getScriptSig().getSignatures();
 
             if(signatures.isEmpty()) {
                 isSigned = false;
