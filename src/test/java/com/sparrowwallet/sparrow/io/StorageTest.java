@@ -17,6 +17,7 @@ import com.sparrowwallet.drongo.wallet.Wallet;
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -192,6 +193,22 @@ public class StorageTest extends IoTest {
         storage.deleteBackups();
         Assertions.assertFalse(backup.exists());
         Assertions.assertTrue(otherBackup.exists());
+        Assertions.assertFalse(storage.hasBackups());
+    }
+
+    @Test
+    public void getBackupsExcludesLinks() throws IOException {
+        File backupDir = createBackupDir("Savings-20250101120000.mv.db");
+        createSymbolicLink(backupDir.toPath().resolve("Savings-20250102120000.mv.db"), Files.createFile(tempDir.resolve("target")));
+
+        assertBackups(backupDir, PersistenceType.DB, "Savings.mv.db", "Savings-20250101120000.mv.db");
+    }
+
+    @Test
+    public void linkedBackupFolderHasNoBackups() throws IOException {
+        Storage storage = new Storage(PersistenceType.DB, new File(tempDir.toFile(), "Savings.mv.db"));
+        createSymbolicLink(tempDir.resolve(Storage.WALLETS_BACKUP_DIR), createBackupDir("Savings-20250101120000.mv.db").toPath());
+
         Assertions.assertFalse(storage.hasBackups());
     }
 
@@ -386,6 +403,27 @@ public class StorageTest extends IoTest {
     }
 
     @Test
+    public void migrateRefusesTargetWithCompactedFile() throws Exception {
+        File walletsDir = Files.createDirectory(tempDir.resolve("wallets")).toFile();
+        File existing = saveDbWallet(walletsDir, watchOnly("foo", existingXpub));
+        Path compacted = Files.move(existing.toPath(), Path.of(existing.getPath() + ".newFile"));
+        byte[] compactedContents = Files.readAllBytes(compacted);
+        File json = writeJsonWallet(new File(walletsDir, "foo.json"), watchOnly("foo", openedXpub));
+        byte[] jsonContents = Files.readAllBytes(json.toPath());
+
+        Storage storage = new Storage(json);
+        try {
+            Assertions.assertThrows(StorageException.class, storage::loadUnencryptedWallet);
+        } finally {
+            storage.closeAndWait();
+        }
+
+        Assertions.assertFalse(existing.exists(), "foo.mv.db was written by the refused migration");
+        Assertions.assertArrayEquals(compactedContents, Files.readAllBytes(compacted), "foo.mv.db.newFile was changed by the refused migration");
+        Assertions.assertArrayEquals(jsonContents, Files.readAllBytes(json.toPath()), "foo.json was changed by the refused migration");
+    }
+
+    @Test
     public void failedMigrateRemovesPartialFile() throws Exception {
         File walletsDir = Files.createDirectory(tempDir.resolve("wallets")).toFile();
         Wallet wallet = watchOnly("broken", openedXpub);
@@ -403,6 +441,15 @@ public class StorageTest extends IoTest {
 
         Assertions.assertFalse(new File(walletsDir, "broken.mv.db").exists(), "partial broken.mv.db left after failed migrate");
         Assertions.assertArrayEquals(jsonContents, Files.readAllBytes(json.toPath()), "broken.json was changed by the failed migration");
+    }
+
+    private Path createSymbolicLink(Path link, Path target) {
+        try {
+            return Files.createSymbolicLink(link, target);
+        } catch(UnsupportedOperationException | IOException e) {
+            //Windows only allows symbolic links to be created in Developer Mode or when elevated
+            throw Assumptions.<RuntimeException>abort("Symbolic links cannot be created: " + e.getMessage());
+        }
     }
 
     private File createBackupDir(String... backupNames) throws IOException {

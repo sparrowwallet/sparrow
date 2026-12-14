@@ -14,12 +14,14 @@ import javafx.concurrent.ScheduledService;
 import javafx.concurrent.Service;
 import javafx.concurrent.Task;
 import org.apache.commons.lang3.concurrent.BasicThreadFactory;
+import org.h2.engine.Constants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -305,7 +307,7 @@ public class Storage {
         }
 
         File previousBackupDir = new File(walletFile.getAbsoluteFile().getParentFile(), WALLETS_BACKUP_DIR);
-        return previousBackupDir.isDirectory() ? List.of(previousBackupDir) : Collections.emptyList();
+        return Files.isDirectory(previousBackupDir.toPath(), LinkOption.NOFOLLOW_LINKS) ? List.of(previousBackupDir) : Collections.emptyList();
     }
 
     /**
@@ -368,7 +370,7 @@ public class Storage {
 
         String extensionPattern = extensions.stream().map(Pattern::quote).collect(Collectors.joining("|", "(?:", ")"));
         Pattern backupPattern = Pattern.compile(Pattern.quote((prefix == null ? "" : prefix + "_") + walletName + "-") + "[0-9]{14}" + extensionPattern);
-        File[] backups = backupDir.listFiles((dir, name) -> backupPattern.matcher(name).matches());
+        File[] backups = backupDir.listFiles((dir, name) -> backupPattern.matcher(name).matches() && !Files.isSymbolicLink(dir.toPath().resolve(name)));
 
         backups = backups == null ? new File[0] : backups;
         Arrays.sort(backups, Comparator.comparing(File::getName).reversed());
@@ -390,8 +392,13 @@ public class Storage {
         Persistence existingPersistence = persistence;
         String walletName = persistence.getWalletName(walletFile, null);
         File migratedFile = new File(walletFile.getParentFile(), walletName + "." + type.getExtension());
-        if(migratedFile.exists()) {
-            throw new StorageException("Cannot migrate " + existingFile.getName() + " as " + migratedFile.getName() + " already exists. Move or rename one of these files and try again.");
+        //The migrated wallet must be written to a new file
+        File compactedFile = new File(migratedFile.getParentFile(), migratedFile.getName() + Constants.SUFFIX_MV_STORE_NEW_FILE);
+        for(File file : List.of(migratedFile, compactedFile)) {
+            if(Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                throw new StorageException("Cannot migrate " + existingFile.getName() + " as " + file.getName() + " already exists. " +
+                        "Move or rename one of these files and try again.");
+            }
         }
 
         try {

@@ -106,17 +106,118 @@ public class DbPersistenceTest {
         }
     }
 
-    @Test
-    public void linkedTableRejectedWithoutExecuting() throws Exception {
-        File marker = tempDir.resolve("output.csv").toFile();
+    private File buildLinkedTableFile(File marker) throws Exception {
         //H2 treats a backslash in a URL setting as an escape, so a Windows marker path must use forward slashes
         String target = "jdbc:h2:" + tempDir.resolve("external") + ";INIT=CREATE TABLE IF NOT EXISTS PUB(ID INT)\\;CALL CSVWRITE('" + marker.getAbsolutePath().replace('\\', '/') + "','SELECT 1')";
         File walletFile = buildWalletFile("create force linked table wallet_master.remote('','" + target.replace("'", "''") + "','sa','','PUB')");
         Assertions.assertTrue(marker.exists(), "fixture did not write the marker");
         marker.delete();
 
+        return walletFile;
+    }
+
+    private Path createSymbolicLink(Path link, Path target) {
+        try {
+            return Files.createSymbolicLink(link, target);
+        } catch(UnsupportedOperationException | IOException e) {
+            //Windows only allows symbolic links to be created in Developer Mode or when elevated
+            throw Assumptions.<RuntimeException>abort("Symbolic links cannot be created: " + e.getMessage());
+        }
+    }
+
+    @Test
+    public void linkedTableRejectedWithoutExecuting() throws Exception {
+        File marker = tempDir.resolve("output.csv").toFile();
+        File walletFile = buildLinkedTableFile(marker);
+
         assertRejected(walletFile);
         Assertions.assertFalse(marker.exists(), "linked table connected during load");
+    }
+
+    @Test
+    public void invalidWalletFileLeftByCompactionRejected() throws Exception {
+        File marker = tempDir.resolve("output.csv").toFile();
+        File walletFile = buildLinkedTableFile(marker);
+        Files.move(walletFile.toPath(), Path.of(walletFile.getPath() + ".newFile"));
+
+        assertRejected(walletFile);
+        Assertions.assertFalse(marker.exists(), "linked table connected during load");
+    }
+
+    @Test
+    public void symlinkToFileWithoutExtensionRejected() throws Exception {
+        Path target = Files.move(buildWalletFile().toPath(), tempDir.resolve("Volume.wallet"));
+        Path link = createSymbolicLink(Files.createDirectory(tempDir.resolve("wallets")).resolve("Savings." + PersistenceType.DB.getExtension()), target);
+
+        assertRejected(link.toFile());
+        Assertions.assertFalse(Files.exists(tempDir.resolve("Volume.." + PersistenceType.DB.getExtension())), "a wallet was written to a file other than the one named");
+    }
+
+    @Test
+    public void symlinkToMissingFileRejected() throws Exception {
+        Path target = tempDir.resolve("Volume.wallet");
+        Path link = createSymbolicLink(Files.createDirectory(tempDir.resolve("wallets")).resolve("Savings." + PersistenceType.DB.getExtension()), target);
+
+        assertRejected(link.toFile());
+        Assertions.assertFalse(Files.exists(target), "a file was created at the target of the link");
+    }
+
+    @Test
+    public void symlinkBesideWalletFileRejected() throws Exception {
+        Path walletsDir = Files.createDirectory(tempDir.resolve("wallets"));
+        Path walletFile = Files.move(buildWalletFile().toPath(), walletsDir.resolve("Savings." + PersistenceType.DB.getExtension()));
+        createSymbolicLink(walletsDir.resolve("Savings"), Files.createFile(tempDir.resolve("Volume")));
+
+        assertRejected(walletFile.toFile());
+        Assertions.assertFalse(Files.exists(tempDir.resolve("Volume." + PersistenceType.DB.getExtension())), "a wallet was written to a file other than the one named");
+    }
+
+    @Test
+    public void walletBesideItsNameInAnotherCaseLoads() throws Exception {
+        Storage storage = createUnencryptedWallet("savings");
+        storage.closeAndWait();
+        Files.createDirectory(tempDir.resolve("Savings"));
+        Files.createDirectory(tempDir.resolve("Budget"));
+        Assumptions.assumeTrue(Files.exists(tempDir.resolve("budget")), "The file system is case sensitive");
+
+        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertTrue(loaded.loadUnencryptedWallet().getWallet().isValid());
+        } finally {
+            loaded.closeAndWait();
+        }
+
+        Storage created = new Storage(PersistenceType.DB, tempDir.resolve("budget." + PersistenceType.DB.getExtension()).toFile());
+        created.setKeyDeriver(new Argon2KeyDeriver());
+        created.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        try {
+            Assertions.assertThrows(StorageException.class, () -> created.saveWallet(createWallet("budget")));
+        } finally {
+            created.closeAndWait();
+        }
+        Assertions.assertFalse(created.getWalletFile().exists(), "a wallet was written to a file other than the one named");
+    }
+
+    @Test
+    public void backslashInWalletFileNameRejected() throws Exception {
+        Assumptions.assumeTrue(File.separatorChar == '/', "A backslash is only part of a file name where it is not the separator");
+        Assertions.assertThrows(StorageException.class, () -> createUnencryptedWallet("a\\b"));
+        Assertions.assertFalse(Files.exists(tempDir.resolve("a")), "a wallet was written to a file other than the one named");
+
+        Storage jsonStorage = new Storage(PersistenceType.JSON, new File(tempDir.toFile(), "store\\vault." + PersistenceType.JSON.getExtension()));
+        jsonStorage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        jsonStorage.saveWallet(createWallet("store\\vault"));
+        jsonStorage.closeAndWait();
+
+        Storage storage = new Storage(jsonStorage.getWalletFile());
+        try {
+            Assertions.assertThrows(StorageException.class, storage::loadUnencryptedWallet);
+        } finally {
+            storage.closeAndWait();
+        }
+
+        Assertions.assertTrue(jsonStorage.getWalletFile().exists(), "the wallet file was removed by the refused migration");
+        Assertions.assertFalse(Files.exists(tempDir.resolve("store")), "a wallet was written to a file other than the one named");
     }
 
     @Test

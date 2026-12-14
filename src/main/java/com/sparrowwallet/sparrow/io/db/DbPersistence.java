@@ -22,6 +22,10 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.flywaydb.core.api.exception.FlywayValidateException;
 import org.h2.api.JavaObjectSerializer;
+import org.h2.engine.ConnectionInfo;
+import org.h2.engine.Constants;
+import org.h2.engine.MetaRecord;
+import org.h2.message.DbException;
 import org.h2.mvstore.Cursor;
 import org.h2.mvstore.DataUtils;
 import org.h2.mvstore.MVMap;
@@ -38,6 +42,7 @@ import org.h2.mvstore.type.MetaType;
 import org.h2.mvstore.type.StringDataType;
 import org.h2.result.RowFactory;
 import org.h2.result.SearchRow;
+import org.h2.store.fs.FileUtils;
 import org.h2.tools.ChangeFileEncryption;
 import org.h2.util.JdbcUtils;
 import org.h2.value.CompareMode;
@@ -58,8 +63,11 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.*;
@@ -121,6 +129,7 @@ public class DbPersistence implements Persistence {
     static {
         System.setProperty(H2_ALLOWED_CLASSES_PROPERTY, H2_NO_ALLOWED_CLASSES);
         JdbcUtils.serializer = new NoDeserializationSerializer();
+        MetaRecord.setStatementFilter(statement -> statement != null && VALID_SCHEMA_DDL_PATTERN.matcher(statement).matches());
     }
 
     private HikariDataSource dataSource;
@@ -1101,7 +1110,46 @@ public class DbPersistence implements Persistence {
             throw new StorageException("Invalid wallet file name " + dbFile.getName());
         }
 
-        return new File(dbFile.getParentFile(), walletName);
+        //The database name must be one that H2 opens as the file named here
+        File dbName = new File(dbFile.getParentFile(), walletName);
+        try {
+            Path dbPath = Path.of(dbName.getPath() + "." + getType().getExtension());
+            String h2Name = new ConnectionInfo(dbName.getPath()).getName();
+            Path h2NamePath = Path.of(h2Name);
+            Path h2RealPath = Path.of(FileUtils.toRealPath(h2Name));
+            boolean samePath = Path.of(h2Name + Constants.SUFFIX_MV_FILE).equals(getRealPath(dbPath));
+            if(Files.isSymbolicLink(dbPath) && (!Files.exists(dbPath) || !samePath)) {
+                throw new StorageException("Wallet file " + dbFile.getName() + " is a link to a file that cannot be opened as a wallet");
+            } else if(!h2RealPath.equals(h2NamePath) && !(Files.exists(dbPath) && isSameEntry(h2NamePath, h2RealPath))) {
+                throw new StorageException("Wallet file " + dbFile.getName() + " cannot be opened while " + h2NamePath.getFileName() + " is in the same folder");
+            } else if(!samePath) {
+                throw new StorageException("Wallet file path contains invalid characters");
+            }
+        } catch(InvalidPathException | DbException e) {
+            throw new StorageException("Wallet file path contains invalid characters", e);
+        }
+
+        return dbName;
+    }
+
+    //A file system that ignores case returns the name of an entry as it is stored, which is still the same entry
+    private boolean isSameEntry(Path path, Path realPath) {
+        try {
+            Object fileKey = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+            return fileKey != null && Objects.equals(path.getParent(), realPath.getParent())
+                    && fileKey.equals(Files.readAttributes(realPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey());
+        } catch(IOException e) {
+            return false;
+        }
+    }
+
+    private Path getRealPath(Path path) {
+        try {
+            return path.toRealPath();
+        } catch(IOException e) {
+            Path absolutePath = path.toAbsolutePath().normalize();
+            return absolutePath.getParent() == null ? absolutePath : getRealPath(absolutePath.getParent()).resolve(absolutePath.getFileName());
+        }
     }
 
     private String getUrl(File dbName, String password) {
