@@ -76,6 +76,9 @@ public class ElectrumServer {
 
     private static final Map<String, String> subscribedScriptHashes = Collections.synchronizedMap(new HashMap<>());
 
+    //The script hashes of wallet nodes for which a subscription has been requested and its answer is yet to be recorded
+    private static final Set<String> subscribingScriptHashes = ConcurrentHashMap.newKeySet();
+
     private static Server previousServer;
 
     static final Map<String, String> retrievedScriptHashes = Collections.synchronizedMap(new HashMap<>());
@@ -991,25 +994,38 @@ public class ElectrumServer {
                 return;
             }
 
-            Map<String, String> result = electrumServerRpc.subscribeScriptHashes(getTransport(), wallet, pathScriptHashes);
+            subscribingScriptHashes.addAll(scriptHashes);
+            try {
+                Map<String, String> result = electrumServerRpc.subscribeScriptHashes(getTransport(), wallet, pathScriptHashes);
 
-            for(String path : result.keySet()) {
-                String status = result.get(path);
+                for(String path : result.keySet()) {
+                    String status = result.get(path);
 
-                WalletNode node = pathNodes.computeIfAbsent(path, p -> nodes.stream().filter(n -> n.getDerivationPath().equals(p)).findFirst().orElse(null));
-                if(node != null) {
-                    String scriptHash = getScriptHash(node);
+                    WalletNode node = pathNodes.computeIfAbsent(path, p -> nodes.stream().filter(n -> n.getDerivationPath().equals(p)).findFirst().orElse(null));
+                    if(node != null) {
+                        String scriptHash = getScriptHash(node);
 
-                    //Check if there is history for this script hash, and if the history has changed since last fetched. The comparison against the
-                    //node's own calculated status is what the already subscribed branch makes: subscriptions drop on every connect while retrieved
-                    //statuses survive, so a node whose outputs disagree with the server would otherwise sit unfetched until its status changed
-                    if(status != null && (!status.equals(retrievedScriptHashes.get(scriptHash)) || !status.equals(getScriptHashStatus(scriptHash, node)))) {
-                        //Set the value for this node to be an empty set to mark it as requiring a get_history RPC call for this wallet
-                        nodeTransactionMap.put(node, new TreeSet<>());
+                        //A status the server has announced for this script hash since the subscription was requested is later than the one the request
+                        //was answered with, and is not announced again until the history next changes, so it is the one recorded
+                        synchronized(subscribedScriptHashes) {
+                            if(subscribedScriptHashes.containsKey(scriptHash)) {
+                                status = subscribedScriptHashes.get(scriptHash);
+                            } else {
+                                subscribedScriptHashes.put(scriptHash, status);
+                            }
+                        }
+
+                        //Check if there is history for this script hash, and if the history has changed since last fetched. The comparison against the
+                        //node's own calculated status is what the already subscribed branch makes: subscriptions drop on every connect while retrieved
+                        //statuses survive, so a node whose outputs disagree with the server would otherwise sit unfetched until its status changed
+                        if(status != null && (!status.equals(retrievedScriptHashes.get(scriptHash)) || !status.equals(getScriptHashStatus(scriptHash, node)))) {
+                            //Set the value for this node to be an empty set to mark it as requiring a get_history RPC call for this wallet
+                            nodeTransactionMap.put(node, new TreeSet<>());
+                        }
                     }
-
-                    updateSubscribedScriptHashStatus(scriptHash, status);
                 }
+            } finally {
+                subscribingScriptHashes.removeAll(scriptHashes);
             }
         } catch (ElectrumServerRpcException e) {
             throw new ServerException(e.getMessage(), e.getCause());
@@ -3073,6 +3089,8 @@ public class ElectrumServer {
         //broadcastedTransactions or via the fetch below) is newly introduced to the wallet by this
         //batch and needs its spent-input nodes identified.
         Set<Sha256Hash> alreadyInWallet = new HashSet<>();
+        //What this batch introduces reaches the wallet further on, once the nodes of the payments in this batch exist for its signatures to be checked against
+        Map<Sha256Hash, BlockTransaction> introduced = new HashMap<>();
         for(SilentPaymentsTx entry : entries) {
             Sha256Hash txid;
             byte[] tweakKey;
@@ -3095,25 +3113,27 @@ public class ElectrumServer {
             } else {
                 existing = broadcastedTransactions.get(txid);
                 if(existing != null) {
-                    transactionMap.put(txid, existing);
+                    //A broadcast transaction is kept for every open wallet to take, so each takes one of its own to label and store
+                    BlockTransaction broadcast = new BlockTransaction(txid, existing.getHeight(), existing.getDate(), existing.getFee(), existing.getTransaction());
+                    transactionMap.put(txid, broadcast);
+                    introduced.put(txid, broadcast);
                 } else {
                     referencesToFetch.put(new BlockTransaction(txid, entry.height, null, null, null), null);
                 }
             }
         }
 
-        //What is fetched reaches the wallet further on, once the nodes of the payments in this batch exist for its signatures to be checked against
-        Map<Sha256Hash, BlockTransaction> fetched = new HashMap<>();
         if(!referencesToFetch.isEmpty()) {
             try {
                 //The second write boundary: these heights come from the subscription rather than from a history call, and reach the wallet just the same
                 Map<BlockTransactionHash, BlockHeader> proven = isVerifyingTransactions() ? verifySilentPaymentReferences(wallet, referencesToFetch) : Collections.emptyMap();
                 Map<Integer, BlockHeader> blockHeaderMap = getBlockHeaders(wallet, referencesToFetch.keySet());
-                fetched.putAll(getTransactions(wallet, referencesToFetch, blockHeaderMap, proven));
+                Map<Sha256Hash, BlockTransaction> fetched = getTransactions(wallet, referencesToFetch, blockHeaderMap, proven);
                 //A transaction the server did not supply, as where it has left the mempool since it was announced, reaches neither the batch nor the wallet,
                 //and is asked for again on the next refresh
                 fetched.values().removeIf(blkTx -> blkTx.equals(UNFETCHABLE_BLOCK_TRANSACTION));
                 transactionMap.putAll(fetched);
+                introduced.putAll(fetched);
             } finally {
                 postProofEvents(wallet);
             }
@@ -3173,16 +3193,16 @@ public class ElectrumServer {
             }
         }
 
-        if(!fetched.isEmpty()) {
-            //A silent payment output is the wallet's only once its node exists, so the signatures of what was fetched are checked here, against every transaction
-            //of the batch. A transaction left out takes the nodes created above for its outputs with it, and a check that fails takes all of them, since
-            //nothing fetched has reached the wallet yet
+        if(!introduced.isEmpty()) {
+            //A silent payment output is the wallet's only once its node exists, so the signatures of what is introduced are checked here, against every
+            //transaction of the batch. A transaction left out takes the nodes created above for its outputs with it, and a check that fails takes all of
+            //them, since nothing introduced has reached the wallet yet
             if(isVerifyingSignatures()) {
                 Function<Sha256Hash, Transaction> inputTransactions = txid -> {
                     BlockTransaction blockTransaction = transactionMap.containsKey(txid) ? transactionMap.get(txid) : wallet.getWalletTransaction(txid);
                     return blockTransaction == null ? null : blockTransaction.getTransaction();
                 };
-                Map<Sha256Hash, Transaction> unconfirmed = fetched.values().stream().filter(blkTx -> blkTx.getHeight() <= 0 && blkTx.getTransaction() != null)
+                Map<Sha256Hash, Transaction> unconfirmed = introduced.values().stream().filter(blkTx -> blkTx.getHeight() <= 0 && blkTx.getTransaction() != null)
                         .collect(Collectors.toMap(BlockTransaction::getHash, BlockTransaction::getTransaction));
                 Set<Sha256Hash> unsigned;
                 try {
@@ -3192,12 +3212,12 @@ public class ElectrumServer {
                     throw e;
                 }
 
-                fetched.keySet().removeAll(unsigned);
+                introduced.keySet().removeAll(unsigned);
                 transactionMap.keySet().removeAll(unsigned);
                 removeNodesPaidBy(wallet, affectedNodes, unsigned);
             }
 
-            wallet.updateTransactions(fetched);
+            wallet.updateTransactions(introduced);
         }
 
         //Include wallet nodes whose UTXOs are spent by any tx newly introduced to the wallet by this
@@ -3296,6 +3316,10 @@ public class ElectrumServer {
         }
 
         return addressNode;
+    }
+
+    static boolean isSubscribingScriptHash(String scriptHash) {
+        return subscribingScriptHashes.contains(scriptHash);
     }
 
     public static String getSubscribedScriptHashStatus(String scriptHash) {

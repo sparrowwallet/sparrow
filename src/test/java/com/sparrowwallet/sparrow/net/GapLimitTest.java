@@ -25,6 +25,8 @@ import java.nio.file.Path;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class GapLimitTest {
@@ -105,6 +107,62 @@ public class GapLimitTest {
         ElectrumServer.electrumServerRpc = new HistoryServer(Map.of(ElectrumServer.getScriptHash(paid), payment), false);
         refresh(wallet);
         assertEquals(15 + wallet.getGapLimit() + 1, receiveChildren(wallet));
+    }
+
+    /**
+     * A server can answer a subscription for a script hash with no history, and announce a payment to it straight afterwards. That announcement is
+     * the only one it makes until the history changes again, and can be read before the answer it follows has been recorded.
+     */
+    @Test
+    public void paymentAnnouncedBeforeSubscriptionIsRecordedIsFound() throws Exception {
+        Wallet wallet = softwareWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 0);
+        WalletNode paid = wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator().next();
+        String paidScriptHash = ElectrumServer.getScriptHash(paid);
+        Transaction payment = new Transaction();
+        payment.addInput(Sha256Hash.wrap(String.format("%064x", 0xc2)), 0, new Script(new byte[0]));
+        payment.addOutput(10_000L, paid.getAddress());
+        ElectrumServer.electrumServerRpc = new HistoryServer(Map.of(paidScriptHash, payment), false) {
+            @Override
+            public Map<String, String> subscribeScriptHashes(Transport transport, Wallet wallet, Map<String, String> pathScriptHashes) {
+                Map<String, String> result = super.subscribeScriptHashes(transport, wallet, pathScriptHashes);
+                if(pathScriptHashes.containsValue(paidScriptHash)) {
+                    String status = result.put(paid.getDerivationPath(), null);
+                    try {
+                        new SubscriptionService().scriptHashStatusUpdated(paidScriptHash, status);
+                    } catch(IllegalStateException e) {
+                        //The history change is posted through Platform.runLater, and no test here starts the JavaFX toolkit
+                        assertEquals("Toolkit not initialized", e.getMessage());
+                    }
+                }
+
+                return result;
+            }
+        };
+        refresh(wallet);
+        assertEquals(1, paid.getTransactionOutputs().size());
+        assertTrue(wallet.getTransactions().containsKey(payment.getTxId()));
+    }
+
+    /**
+     * Only a script hash being subscribed to is recorded from an announcement. Once the request has failed, it is again one the wallet is not
+     * subscribed to, and recording it would leave it looking subscribed and never asked for again.
+     */
+    @Test
+    public void statusAnnouncedAfterSubscriptionFailsIsNotRecorded() throws Exception {
+        Wallet wallet = softwareWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 0);
+        String scriptHash = ElectrumServer.getScriptHash(wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator().next());
+        ElectrumServer.electrumServerRpc = new HistoryServer(Map.of(), false) {
+            @Override
+            public Map<String, String> subscribeScriptHashes(Transport transport, Wallet wallet, Map<String, String> pathScriptHashes) {
+                throw new ElectrumServerRpcException("Failed to subscribe");
+            }
+        };
+        assertThrows(ServerException.class, () -> refresh(wallet));
+
+        assertThrows(IllegalStateException.class, () -> new SubscriptionService().scriptHashStatusUpdated(scriptHash, Utils.bytesToHex(Sha256Hash.hash(scriptHash.getBytes()))));
+        assertFalse(ElectrumServer.getSubscribedScriptHashes().containsKey(scriptHash));
     }
 
     private static void refresh(Wallet wallet) throws ServerException {

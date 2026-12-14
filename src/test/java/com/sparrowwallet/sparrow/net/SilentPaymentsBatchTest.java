@@ -51,6 +51,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -329,6 +330,43 @@ public class SilentPaymentsBatchTest {
         assertEquals(1, affectedNodes.size());
         assertFalse(wallet.getTransactions().containsKey(spend.getTxId()));
         assertEquals(10000L, walletBalance(wallet));
+    }
+
+    /**
+     * A transaction broadcast from here is not fetched, and reaches the wallet along with the node for what it pays the wallet as one that was fetched
+     * does. The history fetched afterwards does not always include that node, and its output would then belong to a transaction the wallet does not hold.
+     */
+    @Test
+    public void addsABroadcastPaymentToTheWallet() throws Exception {
+        Wallet wallet = silentPaymentsWallet();
+        SilentPaymentsTx payment = payment(wallet, 4, 10000L);
+        new ElectrumServer().broadcastTransaction(served.get(payment.tx_hash), null);
+
+        Set<WalletNode> affectedNodes = new ElectrumServer().processSilentPaymentBatch(wallet, List.of(payment));
+
+        assertEquals(1, affectedNodes.size());
+        assertTrue(wallet.getTransactions().containsKey(Sha256Hash.wrap(payment.tx_hash)));
+        assertEquals(10000L, walletBalance(wallet));
+    }
+
+    /**
+     * A transaction broadcast from here is kept for every open wallet to take, and a wallet's transaction carries what is that wallet's own: the label
+     * and the row it is stored in. Each wallet that takes it holds a transaction of its own.
+     */
+    @Test
+    public void holdsABroadcastPaymentApartFromThatOfAnotherWallet() throws Exception {
+        Wallet wallet = silentPaymentsWallet();
+        Wallet otherWallet = silentPaymentsWallet();
+        SilentPaymentsTx payment = payment(wallet, 5, 10000L);
+        Sha256Hash txid = Sha256Hash.wrap(payment.tx_hash);
+        new ElectrumServer().broadcastTransaction(served.get(payment.tx_hash), null);
+
+        new ElectrumServer().processSilentPaymentBatch(wallet, List.of(payment));
+        new ElectrumServer().processSilentPaymentBatch(otherWallet, List.of(payment));
+
+        assertTrue(wallet.getTransactions().containsKey(txid));
+        assertTrue(otherWallet.getTransactions().containsKey(txid));
+        assertNotSame(wallet.getTransactions().get(txid), otherWallet.getTransactions().get(txid));
     }
 
     /**

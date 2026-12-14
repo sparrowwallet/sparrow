@@ -35,14 +35,22 @@ public class SubscriptionService {
     @JsonRpcMethod("blockchain.scripthash.subscribe")
     public void scriptHashStatusUpdated(@JsonRpcParam("scripthash") final String scriptHash, @JsonRpcOptional @JsonRpcParam("status") final String status) {
         Map<String, String> subscribedScriptHashes = ElectrumServer.getSubscribedScriptHashes();
-        if(!subscribedScriptHashes.containsKey(scriptHash)) {
-            log.trace("Received script hash status update for non-wallet script hash: " + scriptHash);
-        } else if(Objects.equals(status, subscribedScriptHashes.get(scriptHash))) {
-            log.debug("Received script hash status update, but status has not changed");
-            return;
-        } else {
-            log.debug("Status updated for script hash " + scriptHash + ", was " + subscribedScriptHashes.get(scriptHash) + " now " + status);
-            subscribedScriptHashes.put(scriptHash, status);
+        synchronized(subscribedScriptHashes) {
+            if(!subscribedScriptHashes.containsKey(scriptHash)) {
+                if(ElectrumServer.isSubscribingScriptHash(scriptHash)) {
+                    //The answer to the subscription has yet to be recorded, and this status is later than the one it carries
+                    log.debug("Status updated for script hash " + scriptHash + " while subscribing, now " + status);
+                    subscribedScriptHashes.put(scriptHash, status);
+                } else {
+                    log.trace("Received script hash status update for non-wallet script hash: " + scriptHash);
+                }
+            } else if(Objects.equals(status, subscribedScriptHashes.get(scriptHash))) {
+                log.debug("Received script hash status update, but status has not changed");
+                return;
+            } else {
+                log.debug("Status updated for script hash " + scriptHash + ", was " + subscribedScriptHashes.get(scriptHash) + " now " + status);
+                subscribedScriptHashes.put(scriptHash, status);
+            }
         }
 
         Platform.runLater(() -> EventManager.get().post(new WalletNodeHistoryChangedEvent(scriptHash, status)));
