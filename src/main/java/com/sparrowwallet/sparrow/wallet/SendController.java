@@ -1489,7 +1489,9 @@ public class SendController extends WalletFormController implements Initializabl
         blockTargetFeeRatesChart.update(event.getTargetBlockFeeRates());
         blockTargetFeeRatesChart.select(getTargetBlocks());
         if(targetBlocksField.isVisible()) {
-            setFeeRate(event.getTargetBlockFeeRates().get(getTargetBlocks()));
+            //A transaction keeps the rate it was built at until it is next built, which may differ from the target rate
+            WalletTransaction walletTransaction = walletTransactionProperty.get();
+            setFeeRate(walletTransaction == null ? event.getTargetBlockFeeRates().get(getTargetBlocks()) : walletTransaction.getFeeRate());
         } else {
             setFeeRatePriority(getFeeRangeRate());
         }
@@ -1656,7 +1658,12 @@ public class SendController extends WalletFormController implements Initializabl
                     return;
                 }
                 utxoSelectorProperty.set(presetUtxoSelector);
-                updateTransaction(replacedTransactionProperty.get() == null);
+                if(replacedTransaction == null) {
+                    updateTransaction();
+                } else {
+                    //Max is switched off in a replacement, so that its higher fee is not taken from the payment it replaces
+                    updateTransaction(false);
+                }
             } else {
                 ExcludeTxoFilter excludeTxoFilter = new ExcludeTxoFilter();
                 if(txoFilterProperty.get() instanceof ExcludeTxoFilter existingTxoFilter) {
@@ -1709,7 +1716,12 @@ public class SendController extends WalletFormController implements Initializabl
                 }
 
                 utxoSelectorProperty.set(presetUtxoSelector);
-                updateTransaction(replacedTransaction == null);
+                if(replacedTransaction == null) {
+                    updateTransaction();
+                } else {
+                    //Max is switched off in a replacement, so that its higher fee is not taken from the payment it replaces
+                    updateTransaction(false);
+                }
             } else {
                 updateTransaction();
             }

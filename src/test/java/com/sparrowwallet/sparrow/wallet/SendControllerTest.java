@@ -29,13 +29,21 @@ public class SendControllerTest {
     private final BlockTransactionHashIndex other = new BlockTransactionHashIndex(FUNDING_TXID, 900, null, null, 3, 400_000);
 
     private SendController sendController;
+    private final List<Boolean> rebuilds = new ArrayList<>();
 
     @BeforeEach
     public void setUp() {
-        //The controller without send.fxml. Rebuilding the transaction reads the fields of the form, so only the selection it would be rebuilt from is checked
+        //The controller without send.fxml. Rebuilding the transaction reads the fields of the form, so only the selection it would be rebuilt from is checked,
+        //and how the payment is rebuilt: as set (null), or with max switched on (true) or off (false)
         sendController = new SendController() {
             @Override
+            public void updateTransaction() {
+                rebuilds.add(null);
+            }
+
+            @Override
             public void updateTransaction(boolean sendAll) {
+                rebuilds.add(sendAll);
             }
         };
         sendController.walletForm = new WalletForm(null, wallet);
@@ -106,6 +114,23 @@ public class SendControllerTest {
         PresetUtxoSelector selector = (PresetUtxoSelector)sendController.getUtxoSelector();
         assertEquals(List.of(firstInput, secondInput), new ArrayList<>(selector.getPresetUtxos()));
         assertEquals(List.of(secondInput), new ArrayList<>(selector.select(1000, groups(secondInput, added, other))));
+    }
+
+    @Test
+    public void coinControlKeepsThePaymentAsSet() {
+        sendController.utxoSelectorProperty().set(new PresetUtxoSelector(new ArrayList<>(List.of(firstInput, secondInput, added))));
+        sendController.excludeUtxo(new ExcludeUtxoEvent(null, added));
+        sendController.walletUtxoStatusChanged(new WalletUtxoStatusChangedEvent(wallet, List.of(other)));
+        assertEquals(Arrays.asList(null, null), rebuilds);
+    }
+
+    @Test
+    public void replacementDoesNotSendMax() throws Exception {
+        setReplacedTransaction();
+        sendController.utxoSelectorProperty().set(new PresetUtxoSelector(new ArrayList<>(List.of(firstInput, secondInput, added)), false, true));
+        sendController.excludeUtxo(new ExcludeUtxoEvent(null, added));
+        sendController.walletUtxoStatusChanged(new WalletUtxoStatusChangedEvent(wallet, List.of(other)));
+        assertEquals(List.of(false, false), rebuilds);
     }
 
     @Test
