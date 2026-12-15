@@ -132,6 +132,30 @@ public class FiatValues {
     }
 
     /**
+     * Removes the rates stored by {@link #recordRates} for transactions the wallet no longer holds, where no other wallet of its master wallet holds them either.
+     *
+     * @param txids the transactions the wallet held, and no longer does
+     * @return the rates removed, keyed by transaction and currency with a null rate for each, which is empty where none were
+     */
+    public static Map<FiatRate.Key, FiatRate> removeRecordedRates(Wallet wallet, Set<Sha256Hash> txids) {
+        Map<FiatRate.Key, FiatRate> removedRates = new HashMap<>();
+        if(!txids.isEmpty()) {
+            Wallet masterWallet = wallet.isMasterWallet() ? wallet : wallet.getMasterWallet();
+            List<Wallet> wallets = new ArrayList<>(masterWallet.getChildWallets());
+            wallets.add(masterWallet);
+            List<FiatRate.Key> keys = wallet.getFiatRates().entrySet().stream()
+                    .filter(entry -> entry.getValue().source() == FiatRate.Source.RECORDED && txids.contains(entry.getKey().txid())
+                            && wallets.stream().noneMatch(held -> held.getTransactions().containsKey(entry.getKey().txid()))).map(Map.Entry::getKey).toList();
+            for(FiatRate.Key key : keys) {
+                wallet.getFiatRates().remove(key);
+                removedRates.put(key, null);
+            }
+        }
+
+        return Collections.unmodifiableMap(removedRates);
+    }
+
+    /**
      * Applies the fiat value entered for a transaction of the given net amount, storing the rate it implies as one set by the user. The sign of the value is ignored.
      * No value (null) removes the rate stored for the transaction, whatever its source, and so does the value at the rate of the exchange source.
      * A value left as it was shown when it was entered changes nothing, whatever the rates have become since, so that no rate is stored or removed where nothing was entered.

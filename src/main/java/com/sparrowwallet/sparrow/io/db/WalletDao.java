@@ -10,8 +10,11 @@ import org.jdbi.v3.sqlobject.statement.SqlQuery;
 import org.jdbi.v3.sqlobject.statement.SqlUpdate;
 
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public interface WalletDao {
@@ -85,12 +88,12 @@ public interface WalletDao {
     @SqlUpdate("set schema ?")
     int setSchema(String schema);
 
-    default Wallet getMainWallet(String schema, String walletName) {
+    default Wallet getMainWallet(String schema, String walletName, Set<Sha256Hash> removedTxids) {
         try {
             setSchema(schema);
             Wallet mainWallet = loadMainWallet();
             if(mainWallet != null) {
-                loadWallet(mainWallet);
+                loadWallet(mainWallet, removedTxids);
 
                 if(walletName != null && !walletName.equals(mainWallet.getName())) {
                     mainWallet.setName(walletName);
@@ -108,7 +111,7 @@ public interface WalletDao {
         try {
             List<Wallet> childWallets = loadChildWallets();
             for(Wallet childWallet : childWallets) {
-                loadWallet(childWallet);
+                loadWallet(childWallet, new HashSet<>());
             }
 
             return childWallets;
@@ -117,18 +120,43 @@ public interface WalletDao {
         }
     }
 
-    default void loadWallet(Wallet wallet) {
+    default void loadWallet(Wallet wallet, Set<Sha256Hash> removedTxids) {
         wallet.getKeystores().addAll(createKeystoreDao().getForWalletId(wallet.getId()));
 
         List<WalletNode> walletNodes = createWalletNodeDao().getForWalletId(wallet.getScriptType().ordinal(), wallet.getId());
         wallet.getPurposeNodes().addAll(walletNodes.stream().filter(WalletNode::isPurposeNode).collect(Collectors.toList()));
         wallet.getPurposeNodes().forEach(walletNode -> walletNode.setWallet(wallet));
 
-        Map<Sha256Hash, BlockTransaction> blockTransactions = createBlockTransactionDao().getForWalletId(wallet.getId());
+        //A transaction no output refers to is not loaded. It is read only where a label is kept or is to be kept for it, to see whether the label was taken
+        //from the address it pays, which gives it again
+        BlockTransactionDao blockTransactionDao = createBlockTransactionDao();
+        DetachedLabelDao detachedLabelDao = createDetachedLabelDao();
+        Map<String, String> detachedLabels = new HashMap<>(detachedLabelDao.getAll());
+        Map<Sha256Hash, BlockTransaction> unusedTransactions = blockTransactionDao.getUnused(wallet);
+        Set<String> labelledOutputTxids = detachedLabels.keySet().stream().filter(entry -> entry.indexOf('<') > 0)
+                .map(entry -> entry.substring(0, entry.indexOf('<'))).collect(Collectors.toSet());
+        boolean detachedLabelsChanged = wallet.detachLabels(unusedTransactions.entrySet().stream()
+                .filter(entry -> entry.getValue().getHash().equals(entry.getKey()))
+                .filter(entry -> (entry.getValue().getLabel() != null && !entry.getValue().getLabel().isEmpty()) || labelledOutputTxids.contains(entry.getKey().toString()))
+                .map(entry -> {
+                    try {
+                        return blockTransactionDao.getForTxId(entry.getKey().getBytes()).getOrDefault(entry.getKey(), entry.getValue());
+                    } catch(RuntimeException e) {
+                        return entry.getValue();
+                    }
+                }), detachedLabels);
+        if(!unusedTransactions.isEmpty()) {
+            blockTransactionDao.deleteBlockTransactions(unusedTransactions.keySet().stream().map(Sha256Hash::getBytes).toList(), wallet.getId());
+        }
+        unusedTransactions.entrySet().stream().filter(entry -> entry.getValue().getHeight() <= 0).forEach(entry -> removedTxids.add(entry.getKey()));
+
+        Map<Sha256Hash, BlockTransaction> blockTransactions = blockTransactionDao.getForWalletId(wallet.getId());
         wallet.updateTransactions(blockTransactions);
 
-        Map<String, String> detachedLabels = createDetachedLabelDao().getAll();
         wallet.getDetachedLabels().putAll(detachedLabels);
+        if(detachedLabelsChanged) {
+            detachedLabelDao.update(wallet);
+        }
 
         wallet.getSilentPaymentAddresses().putAll(createSilentPaymentAddressDao().getAll());
 

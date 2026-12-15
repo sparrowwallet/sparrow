@@ -228,6 +228,34 @@ public class WalletTransactionsEntryTest {
         }
     }
 
+    @Test
+    public void entryOfATransactionHeldWithoutItsBodyIsLeftOut() {
+        Wallet wallet = testWallet();
+        receive(wallet, 0, 100000L);
+        BlockTransaction second = receive(wallet, 1, 50000L);
+        wallet.updateTransactions(Map.of(second.getHash(), new BlockTransaction(Sha256Hash.ZERO_HASH, 0, null, null, null)));
+
+        WalletTransactionsEntry walletTransactionsEntry = new WalletTransactionsEntry(wallet);
+        try {
+            assertEquals(1, walletTransactionsEntry.getChildren().size());
+            assertEquals(100000L, walletTransactionsEntry.getBalance());
+            assertTrue(walletTransactionsEntry.hasIncompleteTransactions());
+
+            walletTransactionsEntry.updateTransactions();
+            assertEquals(1, walletTransactionsEntry.getChildren().size());
+            assertTrue(walletTransactionsEntry.hasIncompleteTransactions());
+
+            //Once the transaction is held in full its entry is added
+            wallet.updateTransactions(Map.of(second.getHash(), second));
+            walletTransactionsEntry.updateTransactions();
+            assertEquals(2, walletTransactionsEntry.getChildren().size());
+            assertEquals(150000L, walletTransactionsEntry.getBalance());
+            assertFalse(walletTransactionsEntry.hasIncompleteTransactions());
+        } finally {
+            walletTransactionsEntry.unregisterForConfirmations();
+        }
+    }
+
     static BlockTransaction transfer(Wallet wallet, BlockTransaction funding, int index, long value) {
         WalletNode node = receiveNode(wallet, index);
         Transaction transaction = new Transaction();

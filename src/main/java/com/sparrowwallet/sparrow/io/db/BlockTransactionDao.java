@@ -6,17 +6,24 @@ import com.sparrowwallet.drongo.wallet.Wallet;
 import org.jdbi.v3.sqlobject.config.RegisterRowMapper;
 import org.jdbi.v3.sqlobject.customizer.Bind;
 import org.jdbi.v3.sqlobject.statement.GetGeneratedKeys;
+import org.jdbi.v3.sqlobject.statement.SqlBatch;
 import org.jdbi.v3.sqlobject.statement.SqlQuery;
 import org.jdbi.v3.sqlobject.statement.SqlUpdate;
 
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public interface BlockTransactionDao {
     @SqlQuery("select id, txid, hash, height, date, fee, label, transaction, blockHash from blockTransaction where wallet = ? order by id")
     @RegisterRowMapper(BlockTransactionMapper.class)
     Map<Sha256Hash, BlockTransaction> getForWalletId(Long id);
+
+    @SqlQuery("select id, txid, hash, height, date, fee, label, null as transaction, blockHash from blockTransaction where wallet = ? order by id")
+    @RegisterRowMapper(BlockTransactionMapper.class)
+    Map<Sha256Hash, BlockTransaction> getHashesForWalletId(Long id);
 
     @SqlQuery("select id, txid, hash, height, date, fee, label, transaction, blockHash from blockTransaction where txid = ?")
     @RegisterRowMapper(BlockTransactionMapper.class)
@@ -34,6 +41,20 @@ public interface BlockTransactionDao {
 
     @SqlUpdate("delete from blockTransaction where wallet = ?")
     void clear(long wallet);
+
+    @SqlBatch("delete from blockTransaction where txid = ? and wallet = ?")
+    void deleteBlockTransactions(List<byte[]> txids, long wallet);
+
+    /**
+     * The stored transactions that none of the outputs loaded for the wallet refer to, by txid and without the transaction of each
+     */
+    default Map<Sha256Hash, BlockTransaction> getUnused(Wallet wallet) {
+        Set<Sha256Hash> outputTransactions = wallet.getOutputTransactionHashes();
+        Map<Sha256Hash, BlockTransaction> unused = new HashMap<>(getHashesForWalletId(wallet.getId()));
+        unused.keySet().removeAll(outputTransactions);
+
+        return unused;
+    }
 
     default void addBlockTransactions(Wallet wallet) {
         Map<Sha256Hash, BlockTransaction> walletTransactions = new HashMap<>(wallet.getTransactions());

@@ -162,19 +162,38 @@ public class DbPersistence implements Persistence {
             validateFile(storage, encryptionKey);
             migrate(storage, MASTER_SCHEMA, encryptionKey);
 
+            Set<Sha256Hash> removedTxids = new HashSet<>();
             Jdbi jdbi = getJdbi(storage, getFilePassword(encryptionKey));
             masterWallet = jdbi.withHandle(handle -> {
                 WalletDao walletDao = handle.attach(WalletDao.class);
-                return walletDao.getMainWallet(MASTER_SCHEMA, getWalletName(storage.getWalletFile(), null));
+                return walletDao.getMainWallet(MASTER_SCHEMA, getWalletName(storage.getWalletFile(), null), removedTxids);
             });
 
             if(masterWallet == null) {
                 throw new StorageException("The wallet file was corrupted. Check the backups folder for previous copies.");
             }
 
-            Map<WalletAndKey, Storage> childWallets = loadChildWallets(storage, masterWallet, encryptionKey);
+            Map<WalletAndKey, Storage> childWallets = loadChildWallets(storage, masterWallet, encryptionKey, removedTxids);
             validateFile(storage, encryptionKey);
             masterWallet.setChildWallets(childWallets.keySet().stream().map(WalletAndKey::getWallet).collect(Collectors.toList()));
+
+            //The rate recorded for an unconfirmed transaction as it was first seen is not kept once no wallet in the file holds the transaction
+            List<FiatRate.Key> unusedRates = masterWallet.getFiatRates().entrySet().stream().filter(entry -> entry.getValue().source() == FiatRate.Source.RECORDED
+                    && removedTxids.contains(entry.getKey().txid()) && !masterWallet.getTransactions().containsKey(entry.getKey().txid())
+                    && masterWallet.getChildWallets().stream().noneMatch(wallet -> wallet.getTransactions().containsKey(entry.getKey().txid()))).map(Map.Entry::getKey).toList();
+            if(!unusedRates.isEmpty()) {
+                unusedRates.forEach(masterWallet.getFiatRates()::remove);
+                jdbi.useHandle(handle -> {
+                    WalletDao walletDao = handle.attach(WalletDao.class);
+                    try {
+                        walletDao.setSchema(MASTER_SCHEMA);
+                        FiatRateDao fiatRateDao = handle.attach(FiatRateDao.class);
+                        unusedRates.forEach(key -> fiatRateDao.addOrUpdate(key, null));
+                    } finally {
+                        walletDao.setSchema(DEFAULT_SCHEMA);
+                    }
+                });
+            }
 
             createUpdateExecutor(masterWallet);
 
@@ -185,7 +204,7 @@ public class DbPersistence implements Persistence {
         }
     }
 
-    private Map<WalletAndKey, Storage> loadChildWallets(Storage storage, Wallet masterWallet, ECKey encryptionKey) throws StorageException {
+    private Map<WalletAndKey, Storage> loadChildWallets(Storage storage, Wallet masterWallet, ECKey encryptionKey, Set<Sha256Hash> removedTxids) throws StorageException {
         Jdbi jdbi = getJdbi(storage, getFilePassword(encryptionKey));
         List<String> schemas = jdbi.withHandle(handle -> {
            return handle.createQuery("show schemas").mapTo(String.class).list();
@@ -199,7 +218,7 @@ public class DbPersistence implements Persistence {
             Jdbi childJdbi = getJdbi(storage, getFilePassword(encryptionKey));
             Wallet wallet = childJdbi.withHandle(handle -> {
                 WalletDao walletDao = handle.attach(WalletDao.class);
-                Wallet childWallet = walletDao.getMainWallet(schema, null);
+                Wallet childWallet = walletDao.getMainWallet(schema, null, removedTxids);
                 childWallet.setName(schema.substring(WALLET_SCHEMA_PREFIX.length()));
                 childWallet.setMasterWallet(masterWallet);
                 return childWallet;
@@ -393,7 +412,19 @@ public class DbPersistence implements Persistence {
                     }
                     if(!dirtyPersistables.clearHistory) {
                         DetachedLabelDao detachedLabelDao = handle.attach(DetachedLabelDao.class);
-                        detachedLabelDao.clearAndAddAll(wallet);
+                        detachedLabelDao.update(wallet);
+                    }
+                }
+
+                if(!dirtyPersistables.removedTransactions.isEmpty()) {
+                    //A transaction the wallet has since come to hold again stays stored
+                    List<byte[]> txids = dirtyPersistables.removedTransactions.stream().filter(txid -> !wallet.getTransactions().containsKey(txid))
+                            .map(Sha256Hash::getBytes).toList();
+                    if(!txids.isEmpty()) {
+                        handle.attach(BlockTransactionDao.class).deleteBlockTransactions(txids, wallet.getId());
+                    }
+                    if(dirtyPersistables.historyNodes.isEmpty() && !dirtyPersistables.clearHistory) {
+                        handle.attach(DetachedLabelDao.class).update(wallet);
                     }
                 }
 
@@ -1281,6 +1312,13 @@ public class DbPersistence implements Persistence {
     }
 
     @Subscribe
+    public void walletTransactionsRemoved(WalletTransactionsRemovedEvent event) {
+        if(persistsFor(event.getWallet())) {
+            updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).removedTransactions.addAll(event.getTxids()));
+        }
+    }
+
+    @Subscribe
     public void walletFiatRatesChanged(WalletFiatRatesChangedEvent event) {
         if(persistsFor(event.getWallet())) {
             updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).fiatRates.putAll(event.getChangedRates()));
@@ -1291,6 +1329,7 @@ public class DbPersistence implements Persistence {
         public boolean deleteAccount;
         public boolean clearHistory;
         public final List<WalletNode> historyNodes = new ArrayList<>();
+        public final Set<Sha256Hash> removedTransactions = new HashSet<>();
         public String label;
         public Integer blockHeight = null;
         public Integer gapLimit = null;
@@ -1314,6 +1353,7 @@ public class DbPersistence implements Persistence {
                     "\nDelete account:" + deleteAccount +
                     "\nClear history:" + clearHistory +
                     "\nNodes:" + historyNodes +
+                    "\nRemoved txs:" + removedTransactions +
                     "\nLabel:" + label +
                     "\nBlockHeight:" + blockHeight +
                     "\nGap limit:" + gapLimit +

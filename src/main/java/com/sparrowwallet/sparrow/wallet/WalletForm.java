@@ -381,9 +381,19 @@ public class WalletForm {
 
         //The fiat rate at the time a transaction was made is the current rate when it is first seen, which the exchange source is not asked for later
         CurrencyRate currentRate = AppServices.getFiatCurrencyExchangeRate();
-        Map<FiatRate.Key, FiatRate> recordedRates = FiatValues.recordRates(currentWallet, previousWallet, currentRate, FiatValues.getCurrency(), Instant.now());
-        if(!recordedRates.isEmpty()) {
-            Platform.runLater(() -> EventManager.get().post(new WalletFiatRatesChangedEvent(currentWallet, recordedRates)));
+        Map<FiatRate.Key, FiatRate> changedRates = new HashMap<>(FiatValues.recordRates(currentWallet, previousWallet, currentRate, FiatValues.getCurrency(), Instant.now()));
+
+        //An unconfirmed transaction the wallet held, and no longer does once none of its outputs refer to it, is not kept in storage either
+        Set<Sha256Hash> removedTxids = previousWallet.getTransactions().entrySet().stream()
+                .filter(entry -> entry.getValue().getHeight() <= 0 && !currentWallet.getTransactions().containsKey(entry.getKey()))
+                .map(Map.Entry::getKey).collect(Collectors.toSet());
+        if(!removedTxids.isEmpty()) {
+            changedRates.putAll(FiatValues.removeRecordedRates(currentWallet, removedTxids));
+            Platform.runLater(() -> EventManager.get().post(new WalletTransactionsRemovedEvent(currentWallet, removedTxids)));
+        }
+
+        if(!changedRates.isEmpty()) {
+            Platform.runLater(() -> EventManager.get().post(new WalletFiatRatesChangedEvent(currentWallet, changedRates)));
         }
 
         return notifyIfChanged(scannedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);

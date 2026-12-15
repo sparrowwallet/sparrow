@@ -14,6 +14,7 @@ import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
+import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
@@ -24,7 +25,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Currency;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -203,6 +206,35 @@ public class WalletFormTest {
         } finally {
             EventManager.get().unregister(listener);
         }
+    }
+
+    /**
+     * An unconfirmed transaction the wallet held before a refresh and not after it is reported, so that it is not kept in storage, and the rate recorded
+     * as it was first seen goes with it.
+     */
+    @Test
+    public void reportsTheUnconfirmedTransactionsARefreshRemoved() {
+        Wallet wallet = testWallet();
+        WalletForm walletForm = new WalletForm(null, wallet);
+        Currency usd = Currency.getInstance("USD");
+        FiatRate recordedRate = new FiatRate(new BigDecimal("95000"), FiatRate.Source.RECORDED);
+        FiatRate enteredRate = new FiatRate(new BigDecimal("96000"), FiatRate.Source.USER);
+        Sha256Hash confirmedTxid = Sha256Hash.of(new byte[] {2});
+        wallet.updateTransactions(Map.of(TXID, new BlockTransaction(TXID, 0, null, 0L, null),
+                confirmedTxid, new BlockTransaction(confirmedTxid, HEIGHT, new Date(1600000000000L), 0L, null)));
+        wallet.setFiatRate(TXID, usd, recordedRate);
+        wallet.setFiatRate(TXID, Currency.getInstance("EUR"), enteredRate);
+        wallet.setFiatRate(confirmedTxid, usd, recordedRate);
+
+        Wallet previousWallet = wallet.copy();
+        assertEquals(Set.of(TXID), wallet.removeUnusedTransactions().keySet());
+
+        assertTrue(reportsChanges(() -> walletForm.handleHistoryFailed(previousWallet, new ServerException("Failed to subscribe"))));
+        assertEquals(Map.of(new FiatRate.Key(TXID, Currency.getInstance("EUR")), enteredRate, new FiatRate.Key(confirmedTxid, usd), recordedRate), wallet.getFiatRates());
+
+        //A transaction the wallet holds as it did before is not reported
+        Wallet unchangedWallet = wallet.copy();
+        assertFalse(reportsChanges(() -> walletForm.handleHistoryFailed(unchangedWallet, new ServerException("Failed to subscribe"))));
     }
 
     /**

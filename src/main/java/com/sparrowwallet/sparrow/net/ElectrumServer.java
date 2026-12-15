@@ -9,6 +9,7 @@ import com.sparrowwallet.drongo.Version;
 import com.sparrowwallet.drongo.address.Address;
 import com.sparrowwallet.drongo.bip47.InvalidPaymentCodeException;
 import com.sparrowwallet.drongo.bip47.PaymentCode;
+import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.*;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.silentpayments.InvalidSilentPaymentException;
@@ -199,6 +200,9 @@ public class ElectrumServer {
     private final Map<Wallet, Set<Sha256Hash>> unsignedThisPass = new HashMap<>();
 
     private final Map<Sha256Hash, Transaction> spentTransactionsThisPass = new HashMap<>();
+
+    //The script hashes this task subscribed to and was answered for with no history
+    private final Set<String> unusedThisPass = new HashSet<>();
 
     private static final Set<Sha256Hash> unsignedWarnedTxids = ConcurrentHashMap.newKeySet();
 
@@ -592,17 +596,21 @@ public class ElectrumServer {
                     }
 
                     //Clear transaction outputs for nodes that have no history - this is useful when a transaction is replaced in the mempool. A node a reorg
-                    //invalidated during this pass has no status because it was invalidated, not because it has no history, and is left for the refresh
-                    if(nodes != null) {
-                        for(WalletNode node : nodes) {
+                    //invalidated during this pass has no status because it was invalidated, not because it has no history, and is left for the refresh.
+                    //In a fetch of every node, only those this pass was told have no history are cleared, as a transaction may also be replaced while the wallet
+                    //is closed. The addresses of a silent payments wallet are found by its scan, which the history of an address can follow later
+                    if(nodes != null || wallet.getPolicyType() != PolicyType.SINGLE_SP) {
+                        for(WalletNode node : (nodes == null ? walletNodes.keySet() : nodes)) {
                             String scriptHash = getScriptHash(node);
-                            if(retrievedScriptHashes.get(scriptHash) == null && !node.getTransactionOutputs().isEmpty()
+                            if(retrievedScriptHashes.get(scriptHash) == null && !node.getTransactionOutputs().isEmpty() && (nodes != null || unusedThisPass.contains(scriptHash))
                                     && (invalidatedBeforeFetch.contains(scriptHash) || !invalidatedScriptHashes.contains(scriptHash))) {
                                 log.debug("Clearing transaction history for " + node);
                                 node.updateTransactionOutputs(node.getWallet(), Collections.emptySet());
                             }
                         }
                     }
+
+                    wallet.removeUnusedTransactions();
 
                     return true;
                 } finally {
@@ -845,7 +853,7 @@ public class ElectrumServer {
             //Optimistic optimizations from guessing the script hash status based on known information
             Map<Sha256Hash, BlockTransaction> candidateTxs = new LinkedHashMap<>(broadcastedTransactions);
             wallet.getTransactions().forEach((txid, blkTx) -> {
-                if(blkTx.getHeight() <= 0) {
+                if(blkTx.getHeight() <= 0 && blkTx.getTransaction() != null) {
                     candidateTxs.putIfAbsent(txid, blkTx);
                 }
             });
@@ -1015,6 +1023,10 @@ public class ElectrumServer {
                             }
                         }
 
+                        if(status == null) {
+                            unusedThisPass.add(scriptHash);
+                        }
+
                         //Check if there is history for this script hash, and if the history has changed since last fetched. The comparison against the
                         //node's own calculated status is what the already subscribed branch makes: subscriptions drop on every connect while retrieved
                         //statuses survive, so a node whose outputs disagree with the server would otherwise sit unfetched until its status changed
@@ -1096,7 +1108,7 @@ public class ElectrumServer {
             Map.Entry<BlockTransactionHash, Transaction> entry = iter.next();
             BlockTransactionHash reference = entry.getKey();
             BlockTransaction blockTransaction = wallet.getWalletTransaction(reference.getHash());
-            if(blockTransaction != null) {
+            if(blockTransaction != null && blockTransaction.getTransaction() != null) {
                 //A reference proven this pass is not removed even where its height is unchanged: the only way it was proven at an unchanged height is that
                 //its stored block was orphaned, so it must be rebuilt to carry the block it is now proven against. Its transaction comes from the wallet below,
                 //so nothing is fetched for it
@@ -1115,6 +1127,20 @@ public class ElectrumServer {
         if(!references.isEmpty()) {
             Map<Integer, BlockHeader> blockHeaderMap = getBlockHeaders(wallet, references.keySet());
             transactionMap = getTransactions(wallet, references, blockHeaderMap, proven);
+
+            //A transaction that could not be retrieved, or whose block could not be, is asked for again on the next refresh. The pass ends here where
+            //the wallet holds the transaction, which stays as it is held, and otherwise once the rest of what was retrieved has reached the wallet,
+            //in calculating the history of the nodes that refer to it
+            for(Iterator<Map.Entry<Sha256Hash, BlockTransaction>> iter = transactionMap.entrySet().iterator(); iter.hasNext(); ) {
+                Map.Entry<Sha256Hash, BlockTransaction> entry = iter.next();
+                if(entry.getValue().equals(UNFETCHABLE_BLOCK_TRANSACTION)) {
+                    if(wallet.getTransactions().containsKey(entry.getKey())) {
+                        throw new ServerException("Could not retrieve transaction for hash " + entry.getKey());
+                    }
+
+                    iter.remove();
+                }
+            }
         }
 
         if(isVerifyingSignatures()) {
@@ -2287,6 +2313,13 @@ public class ElectrumServer {
 
                     try {
                         transaction = new Transaction(Utils.hexToBytes(strRawTx));
+                        transaction.verify();
+                        if(transaction.getWeightUnits() > Transaction.MAX_BLOCK_SIZE_VBYTES * Transaction.WITNESS_SCALE_FACTOR) {
+                            throw new VerificationException.LargerThanMaxBlockSize();
+                        }
+                        if(!new Transaction(transaction.bitcoinSerialize()).getTxId().equals(transaction.getTxId())) {
+                            throw new ProtocolException("Transaction is not parsed as it is written");
+                        }
                     } catch(Exception e) {
                         log.error("Could not parse tx: " + strRawTx, e);
                         continue;
@@ -2413,7 +2446,7 @@ public class ElectrumServer {
             for(int outputIndex = 0; outputIndex < transaction.getOutputs().size(); outputIndex++) {
                 TransactionOutput output = transaction.getOutputs().get(outputIndex);
                 if (output.getScript().equals(nodeScript)) {
-                    BlockTransactionHashIndex receivingTXO = new BlockTransactionHashIndex(reference.getHash(), reference.getHeight(), blockTransaction.getDate(), blockTransaction.getFee(), output.getIndex(), output.getValue());
+                    BlockTransactionHashIndex receivingTXO = new BlockTransactionHashIndex(reference.getHash(), reference.getHeight(), blockTransaction.getDate(), blockTransaction.getFee(), outputIndex, output.getValue());
                     transactionOutputs.add(receivingTXO);
                 }
             }
@@ -2456,7 +2489,7 @@ public class ElectrumServer {
                 TransactionOutput spentOutput = previousTransaction.getTransaction().getOutputs().get((int)input.getOutpoint().getIndex());
                 if(spentOutput.getScript().equals(nodeScript)) {
                     BlockTransactionHashIndex spendingTXI = new BlockTransactionHashIndex(reference.getHash(), reference.getHeight(), blockTransaction.getDate(), blockTransaction.getFee(), inputIndex, spentOutput.getValue());
-                    BlockTransactionHashIndex spentTXO = new BlockTransactionHashIndex(spentTxHash.getHash(), spentTxHash.getHeight(), previousTransaction.getDate(), previousTransaction.getFee(), spentOutput.getIndex(), spentOutput.getValue(), spendingTXI);
+                    BlockTransactionHashIndex spentTXO = new BlockTransactionHashIndex(spentTxHash.getHash(), spentTxHash.getHeight(), previousTransaction.getDate(), previousTransaction.getFee(), input.getOutpoint().getIndex(), spentOutput.getValue(), spendingTXI);
 
                     BlockTransactionHashIndex receivedTXO = receivedOutputs.get(new HashIndex(spentTXO.getHash(), spentTXO.getIndex()));
                     if(receivedTXO == null) {

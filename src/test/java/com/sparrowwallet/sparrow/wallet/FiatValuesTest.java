@@ -39,6 +39,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Currency;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -475,6 +476,38 @@ public class FiatValuesTest {
         Assertions.assertEquals(rate, fiatValues.getRate(account, transfer, ExchangeSource.COINGECKO, USD));
 
         Assertions.assertEquals(1, FiatValues.recordRates(nested, new Wallet("nested"), new CurrencyRate(USD, 48100.0, now), USD, now).size());
+        Assertions.assertEquals(2, master.getFiatRates().size());
+    }
+
+    @Test
+    public void recordedRateIsRemovedWithATransactionNoWalletHoldsAnyLonger() {
+        BlockTransaction replaced = transaction(1, 0, null);
+        BlockTransaction transfer = transaction(2, 0, null);
+        BlockTransaction entered = transaction(3, 0, null);
+        Wallet master = wallet(transfer);
+        master.setName("master");
+        Wallet account = wallet();
+        account.setMasterWallet(master);
+        master.getChildWallets().add(account);
+
+        FiatRate recordedRate = new FiatRate(new BigDecimal("48000.25"), FiatRate.Source.RECORDED);
+        FiatRate enteredRate = new FiatRate(new BigDecimal("48100"), FiatRate.Source.USER);
+        master.setFiatRate(replaced.getHash(), USD, recordedRate);
+        master.setFiatRate(replaced.getHash(), EUR, recordedRate);
+        master.setFiatRate(transfer.getHash(), USD, recordedRate);
+        master.setFiatRate(entered.getHash(), USD, enteredRate);
+
+        //The account held all three, of which the master wallet still holds the transfer
+        Map<FiatRate.Key, FiatRate> expectedRates = new HashMap<>();
+        expectedRates.put(new FiatRate.Key(replaced.getHash(), USD), null);
+        expectedRates.put(new FiatRate.Key(replaced.getHash(), EUR), null);
+        Map<FiatRate.Key, FiatRate> removedRates = FiatValues.removeRecordedRates(account, Set.of(replaced.getHash(), transfer.getHash(), entered.getHash()));
+        Assertions.assertEquals(expectedRates, removedRates);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> removedRates.put(new FiatRate.Key(TXID, USD), recordedRate));
+        Assertions.assertEquals(Map.of(new FiatRate.Key(transfer.getHash(), USD), recordedRate, new FiatRate.Key(entered.getHash(), USD), enteredRate), master.getFiatRates());
+
+        Assertions.assertEquals(Map.of(), FiatValues.removeRecordedRates(master, Set.of()));
+        Assertions.assertEquals(Map.of(), FiatValues.removeRecordedRates(master, Set.of(transfer.getHash())));
         Assertions.assertEquals(2, master.getFiatRates().size());
     }
 

@@ -156,6 +156,11 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
     }
 
     public boolean isComplete(Map<HashIndex, BlockTransactionHashIndex> walletTxos) {
+        if(blockTransaction.getTransaction() == null) {
+            log.warn("TransactionEntry " + blockTransaction.getHash() + " for wallet " + getWallet().getFullName() + " is held without its transaction");
+            return false;
+        }
+
         Set<HashIndex> inputChildren = getChildHashIndexes(HashIndexEntry.Type.INPUT);
         Set<HashIndex> outputChildren = getChildHashIndexes(HashIndexEntry.Type.OUTPUT);
         int validEntries = 0;
@@ -171,8 +176,8 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
                 }
             }
         }
-        for(TransactionOutput txOutput : blockTransaction.getTransaction().getOutputs()) {
-            BlockTransactionHashIndex ref = walletTxos.get(new HashIndex(txOutput.getHash(), txOutput.getIndex()));
+        for(int i = 0; i < blockTransaction.getTransaction().getOutputs().size(); i++) {
+            BlockTransactionHashIndex ref = walletTxos.get(new HashIndex(blockTransaction.getTransaction().getTxId(), i));
             if(ref != null) {
                 validEntries++;
                 if(!outputChildren.contains(new HashIndex(ref.getHash(), ref.getIndex()))) {

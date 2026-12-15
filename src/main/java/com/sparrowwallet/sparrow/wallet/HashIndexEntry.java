@@ -19,6 +19,8 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
     private final BlockTransactionHashIndex hashIndex;
     private final Type type;
     private final KeyPurpose keyPurpose;
+    //An entry can be shown for longer than the wallet holds its transaction
+    private BlockTransaction blockTransaction;
 
     public HashIndexEntry(Wallet wallet, BlockTransactionHashIndex hashIndex, Type type, KeyPurpose keyPurpose) {
         super(wallet.isNested() ? wallet.getMasterWallet() : wallet, hashIndex.getLabel(), hashIndex.getSpentBy() != null ? List.of(new HashIndexEntry(wallet, hashIndex.getSpentBy(), Type.INPUT, keyPurpose)) : Collections.emptyList());
@@ -26,6 +28,7 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
         this.hashIndex = hashIndex;
         this.type = type;
         this.keyPurpose = keyPurpose;
+        this.blockTransaction = getWallet().getWalletTransaction(hashIndex.getHash());
 
         labelProperty().addListener((observable, oldValue, newValue) -> {
             if(!Objects.equals(hashIndex.getLabel(), newValue)) {
@@ -53,7 +56,12 @@ public class HashIndexEntry extends Entry implements Comparable<HashIndexEntry> 
     }
 
     public BlockTransaction getBlockTransaction() {
-        return getWallet().getWalletTransaction(hashIndex.getHash());
+        BlockTransaction walletTransaction = getWallet().getWalletTransaction(hashIndex.getHash());
+        if(walletTransaction != null) {
+            blockTransaction = walletTransaction;
+        }
+
+        return blockTransaction;
     }
 
     public String getDescription() {

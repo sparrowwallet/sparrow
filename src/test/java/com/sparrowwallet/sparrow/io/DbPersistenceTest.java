@@ -4,6 +4,7 @@ import com.google.common.eventbus.Subscribe;
 import com.sparrowwallet.drongo.ExtendedKey;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
+import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.address.Address;
 import com.sparrowwallet.drongo.address.P2TRAddress;
 import com.sparrowwallet.drongo.bip47.PaymentCode;
@@ -12,10 +13,13 @@ import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.HashIndex;
+import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
+import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentAddress;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
+import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.FiatRate;
@@ -33,6 +37,7 @@ import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryClearedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
+import com.sparrowwallet.sparrow.event.WalletTransactionsRemovedEvent;
 import com.sparrowwallet.sparrow.io.db.DbPersistence;
 import com.sparrowwallet.sparrow.wallet.NodeEntry;
 import org.junit.jupiter.api.AfterEach;
@@ -57,6 +62,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.Currency;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -1429,6 +1435,251 @@ public class DbPersistenceTest {
         }
 
         return rows;
+    }
+
+    @Test
+    public void transactionsNoOutputRefersToAreNotKeptOnLoading() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("History." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createSeedWallet("History");
+        Wallet nested = addNestedWallet(wallet);
+        PaymentCode externalPaymentCode = nested.getKeystores().getFirst().getExternalPaymentCode();
+        WalletNode node = getReceiveNode(wallet);
+        WalletNode nestedNode = getReceiveNode(nested);
+        node.setLabel("Savings");
+
+        //The wallet has received a payment, and spent it in a notification to the payment code its nested wallet is for
+        Transaction funding = createPayment(1, node.getAddress());
+        Transaction notification = new Transaction();
+        notification.addInput(funding.getTxId(), 0, new Script(new byte[0]));
+        notification.addOutput(546L, externalPaymentCode.getNotificationAddress());
+        notification.addOutput(0L, new Script(Utils.concat(Utils.hexToBytes("6a4c50010002"), new byte[77])));
+        node.getTransactionOutputs().add(new BlockTransactionHashIndex(funding.getTxId(), 100, new Date(1000), 0L, 0, 10_000L,
+                new BlockTransactionHashIndex(notification.getTxId(), 101, new Date(2000), 200L, 0, 10_000L)));
+
+        //The nested wallet holds the notification it was created for, and a payment to it is in the mempool, where the others below once were
+        Transaction received = createPayment(6, wallet.getPaymentCode().getNotificationAddress());
+        nested.getNode(KeyPurpose.NOTIFICATION).getTransactionOutputs().add(new BlockTransactionHashIndex(received.getTxId(), 0, null, 200L, 0, 10_000L));
+        Transaction nestedPayment = createPayment(2, nestedNode.getAddress());
+        nestedNode.getTransactionOutputs().add(new BlockTransactionHashIndex(nestedPayment.getTxId(), 0, null, 200L, 0, 10_000L));
+        Transaction replaced = createPayment(3, node.getAddress());
+        Transaction reorged = createPayment(4, node.getAddress());
+        Transaction nestedReplaced = createPayment(5, nestedNode.getAddress());
+
+        wallet.updateTransactions(Map.of(funding.getTxId(), new BlockTransaction(funding.getTxId(), 100, new Date(1000), 0L, funding),
+                notification.getTxId(), new BlockTransaction(notification.getTxId(), 101, new Date(2000), 200L, notification),
+                nestedPayment.getTxId(), new BlockTransaction(nestedPayment.getTxId(), 0, null, 200L, nestedPayment),
+                replaced.getTxId(), new BlockTransaction(replaced.getTxId(), 0, null, 200L, replaced, null, "Rent"),
+                reorged.getTxId(), new BlockTransaction(reorged.getTxId(), 102, new Date(3000), 200L, reorged, null, "Savings")));
+        nested.updateTransactions(Map.of(received.getTxId(), new BlockTransaction(received.getTxId(), 0, null, 200L, received),
+                nestedPayment.getTxId(), new BlockTransaction(nestedPayment.getTxId(), 0, null, 200L, nestedPayment),
+                nestedReplaced.getTxId(), new BlockTransaction(nestedReplaced.getTxId(), 0, null, 200L, nestedReplaced, null, "Gift")));
+
+        FiatRate recorded = new FiatRate(new BigDecimal("95000"), FiatRate.Source.RECORDED);
+        FiatRate user = new FiatRate(new BigDecimal("96000"), FiatRate.Source.USER);
+        for(Transaction transaction : List.of(funding, notification, nestedPayment, replaced, reorged, nestedReplaced)) {
+            wallet.setFiatRate(transaction.getTxId(), USD, recorded);
+        }
+        wallet.setFiatRate(replaced.getTxId(), EUR, user);
+
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        storage.closeAndWait();
+        Assertions.assertEquals(5, countRows(storage.getWalletFile(), "wallet_master.blockTransaction"));
+        Assertions.assertEquals(3, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".blockTransaction"));
+
+        Map<FiatRate.Key, FiatRate> expectedRates = Map.of(new FiatRate.Key(funding.getTxId(), USD), recorded, new FiatRate.Key(notification.getTxId(), USD), recorded,
+                new FiatRate.Key(nestedPayment.getTxId(), USD), recorded, new FiatRate.Key(reorged.getTxId(), USD), recorded, new FiatRate.Key(replaced.getTxId(), EUR), user);
+
+        //Loading a second time finds the file as the first load left it
+        for(int i = 0; i < 2; i++) {
+            Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+            try {
+                Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+                Wallet loadedNested = loaded.getChildWallets().getFirst();
+                Assertions.assertEquals(Set.of(funding.getTxId(), notification.getTxId()), loaded.getTransactions().keySet());
+                Assertions.assertEquals(Set.of(received.getTxId(), nestedPayment.getTxId()), loadedNested.getTransactions().keySet());
+                Assertions.assertArrayEquals(received.bitcoinSerialize(), loadedNested.getTransactions().get(received.getTxId()).getTransaction().bitcoinSerialize());
+                Assertions.assertEquals(Set.of(received.getTxId()),
+                        loadedNested.getNode(KeyPurpose.NOTIFICATION).getTransactionOutputs().stream().map(BlockTransactionHashIndex::getHash).collect(Collectors.toSet()));
+                Assertions.assertEquals(Map.of(), loadedNested.removeUnusedTransactions());
+                Assertions.assertEquals(Map.of(), loaded.removeUnusedTransactions());
+                Assertions.assertArrayEquals(notification.bitcoinSerialize(), loaded.getTransactions().get(notification.getTxId()).getTransaction().bitcoinSerialize());
+                Assertions.assertEquals(101, loaded.getTransactions().get(notification.getTxId()).getHeight());
+                Assertions.assertEquals(Set.of(loaded.getTransactions().get(notification.getTxId())), loaded.getNotificationTransaction(externalPaymentCode).keySet());
+                Assertions.assertEquals(1, getReceiveNode(loaded).getTransactionOutputs().size());
+                Assertions.assertEquals(1, getReceiveNode(loadedNested).getTransactionOutputs().size());
+
+                //A label is kept for the return of the transaction, other than one it would be given again from the label of an address
+                Assertions.assertEquals(Map.of(replaced.getTxId().toString(), "Rent"), loaded.getDetachedLabels());
+                Assertions.assertEquals(Map.of(nestedReplaced.getTxId().toString(), "Gift"), loadedNested.getDetachedLabels());
+
+                //The rate recorded as a transaction was first seen goes with it only where it did not confirm and no wallet in the file still holds it
+                Assertions.assertEquals(expectedRates, loaded.getFiatRates());
+            } finally {
+                reopened.closeAndWait();
+            }
+
+            Assertions.assertEquals(2, countRows(storage.getWalletFile(), "wallet_master.blockTransaction"));
+            Assertions.assertEquals(2, countRows(storage.getWalletFile(), "\"wallet_" + nested.getName() + "\".blockTransaction"));
+            Assertions.assertEquals(1, countRows(storage.getWalletFile(), "wallet_master.detachedLabel"));
+            Assertions.assertEquals(5, countRows(storage.getWalletFile(), "wallet_master.fiatRate"));
+        }
+    }
+
+    @Test
+    public void labelsNotTakenFromTheAddressPaidAreKeptOnLoading() throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, tempDir.resolve("Labels." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createWallet("Labels");
+        WalletNode node = getReceiveNode(wallet);
+        WalletNode exchangeNode = wallet.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 1).findFirst().orElseThrow();
+        WalletNode unlabelledNode = wallet.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 2).findFirst().orElseThrow();
+        node.setLabel("Savings");
+        exchangeNode.setLabel("Exchange");
+
+        //Each has the label of an address of the wallet, which is not the address it pays for any but the first
+        Transaction toSavings = createPayment(1, node.getAddress());
+        Transaction toOther = createPayment(2, unlabelledNode.getAddress());
+        Transaction toBoth = createPayment(3, exchangeNode.getAddress());
+        toBoth.addOutput(10_000L, node.getAddress());
+        Transaction toExchange = createPayment(4, exchangeNode.getAddress());
+        wallet.updateTransactions(Map.of(toSavings.getTxId(), new BlockTransaction(toSavings.getTxId(), 100, new Date(1000), 0L, toSavings, null, "Savings"),
+                toOther.getTxId(), new BlockTransaction(toOther.getTxId(), 100, new Date(1000), 0L, toOther, null, "Savings"),
+                toBoth.getTxId(), new BlockTransaction(toBoth.getTxId(), 0, null, 0L, toBoth, null, "Savings"),
+                toExchange.getTxId(), new BlockTransaction(toExchange.getTxId(), 0, null, 0L, toExchange)));
+        wallet.getDetachedLabels().putAll(Map.of(toSavings.getTxId() + "<0", "Savings (received)", toOther.getTxId() + "<0", "Savings (received)",
+                toBoth.getTxId() + "<0", "Savings (received)", toBoth.getTxId() + "<1", "Savings (change)", toExchange.getTxId() + "<0", "Exchange (sent)",
+                toExchange.getTxId() + "<1", "Exchange (sent)", Sha256Hash.of(new byte[] {9}) + "<0", "Savings (received)"));
+        storage.saveWallet(wallet);
+        storage.closeAndWait();
+
+        Map<String, String> expected = Map.of(toOther.getTxId().toString(), "Savings", toBoth.getTxId().toString(), "Savings", toOther.getTxId() + "<0", "Savings (received)",
+                toBoth.getTxId() + "<0", "Savings (received)", toExchange.getTxId() + "<1", "Exchange (sent)", Sha256Hash.of(new byte[] {9}) + "<0", "Savings (received)");
+        for(int i = 0; i < 2; i++) {
+            Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+            try {
+                Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+                Assertions.assertEquals(Map.of(), loaded.getTransactions());
+                Assertions.assertEquals(expected, loaded.getDetachedLabels());
+            } finally {
+                reopened.closeAndWait();
+            }
+
+            Assertions.assertEquals(0, countRows(storage.getWalletFile(), "wallet_master.blockTransaction"));
+            Assertions.assertEquals(6, countRows(storage.getWalletFile(), "wallet_master.detachedLabel"));
+        }
+    }
+
+    @Test
+    public void transactionsTheWalletNoLongerHoldsAreDeletedOnUpdate() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("History." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createWallet("History");
+        WalletNode node = getReceiveNode(wallet);
+        Transaction original = createPayment(1, node.getAddress());
+        Transaction other = createPayment(2, node.getAddress());
+        node.getTransactionOutputs().add(new BlockTransactionHashIndex(original.getTxId(), 0, null, 200L, 0, 10_000L));
+        node.getTransactionOutputs().add(new BlockTransactionHashIndex(other.getTxId(), 0, null, 200L, 0, 10_000L));
+        wallet.updateTransactions(Map.of(original.getTxId(), new BlockTransaction(original.getTxId(), 0, null, 200L, original, null, "Rent"),
+                other.getTxId(), new BlockTransaction(other.getTxId(), 0, null, 200L, other)));
+        storage.saveWallet(wallet);
+
+        //The first payment is replaced in the mempool
+        Transaction replacement = createPayment(3, node.getAddress());
+        wallet.updateTransactions(Map.of(replacement.getTxId(), new BlockTransaction(replacement.getTxId(), 0, null, 300L, replacement)));
+        node.updateTransactionOutputs(wallet, new TreeSet<>(List.of(new BlockTransactionHashIndex(other.getTxId(), 0, null, 200L, 0, 10_000L),
+                new BlockTransactionHashIndex(replacement.getTxId(), 0, null, 300L, 0, 10_000L))));
+        Assertions.assertEquals(Set.of(original.getTxId()), wallet.removeUnusedTransactions().keySet());
+
+        ((DbPersistence)persistence).walletHistoryChanged(new WalletHistoryChangedEvent(wallet, storage, List.of(node), List.of()));
+        ((DbPersistence)persistence).walletTransactionsRemoved(new WalletTransactionsRemovedEvent(wallet, Set.of(original.getTxId(), other.getTxId())));
+        persistence.updateWallet(storage, wallet);
+        storage.closeAndWait();
+
+        Assertions.assertEquals(2, countRows(storage.getWalletFile(), "wallet_master.blockTransaction"));
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(Set.of(other.getTxId(), replacement.getTxId()), loaded.getTransactions().keySet());
+            Assertions.assertEquals(Map.of(original.getTxId().toString(), "Rent"), loaded.getDetachedLabels());
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    @Test
+    public void detachedLabelsAreWrittenAsTheyChange() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Labels." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        Wallet wallet = createWallet("Labels");
+        WalletNode node = getReceiveNode(wallet);
+        node.setLabel("Savings");
+
+        //The wallet once held a transaction paying the address four times, and was stored then with the labels of its outputs
+        Transaction payment = createPayment(1, node.getAddress());
+        for(int i = 0; i < 3; i++) {
+            payment.addOutput(10_000L, node.getAddress());
+        }
+        wallet.updateTransactions(Map.of(payment.getTxId(), new BlockTransaction(payment.getTxId(), 0, null, 200L, payment)));
+        String txid = payment.getTxId().toString();
+        String otherTxid = Sha256Hash.of(new byte[] {2}).toString();
+        wallet.getDetachedLabels().putAll(Map.of(txid, "Savings", txid + "<0", "Savings (received)", txid + "<1", "Savings (change)", txid + "<2", "Savings (sent)",
+                txid + "<3", "Deposit", txid + ">0", "Savings (input)", txid + ":0", "FROZEN", otherTxid + "<0", "Other (received)"));
+        storage.saveWallet(wallet);
+        storage.closeAndWait();
+        Assertions.assertEquals(8, countRows(storage.getWalletFile(), "wallet_master.detachedLabel"));
+
+        //The label of an output is kept for its return other than where it would be given again from the label of its address
+        Map<String, String> expected = new HashMap<>(Map.of(txid, "Savings", txid + "<3", "Deposit", txid + ">0", "Savings (input)", txid + ":0", "FROZEN",
+                otherTxid + "<0", "Other (received)"));
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(expected, loaded.getDetachedLabels());
+
+            loaded.getDetachedLabels().remove(txid + ":0");
+            loaded.getDetachedLabels().put(txid + "<3", "Withdrawal");
+            loaded.getDetachedLabels().put(otherTxid, "a".repeat(300));
+            ((DbPersistence)reopenedPersistence).walletHistoryChanged(new WalletHistoryChangedEvent(loaded, reopened, List.of(getReceiveNode(loaded)), List.of()));
+            reopenedPersistence.updateWallet(reopened, loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        expected.remove(txid + ":0");
+        expected.put(txid + "<3", "Withdrawal");
+        expected.put(otherTxid, "a".repeat(255));
+        Assertions.assertEquals(5, countRows(storage.getWalletFile(), "wallet_master.detachedLabel"));
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertEquals(expected, verified.loadUnencryptedWallet().getWallet().getDetachedLabels());
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    private static WalletNode getReceiveNode(Wallet wallet) {
+        return wallet.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == 0).findFirst().orElseThrow();
+    }
+
+    private static Transaction createPayment(int coin, Address address) {
+        Transaction transaction = new Transaction();
+        transaction.addInput(Sha256Hash.of(new byte[] {(byte)coin}), 0, new Script(new byte[0]));
+        transaction.addOutput(10_000L, address);
+
+        return transaction;
     }
 
     @Test
