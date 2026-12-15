@@ -1588,6 +1588,11 @@ public class HeadersController extends TransactionFormController implements Init
                 } else {
                     AppServices.showErrorDialog("Error broadcasting transaction", "The fee for the replacement transaction was insufficient. Increase the fee to try again.");
                 }
+            } else if(failMessage.contains("insufficient feerate: does not improve feerate diagram")) {
+                AppServices.showErrorDialog("Error broadcasting transaction", "The fee rate for the replacement transaction was insufficient. Increase the fee rate to try again.");
+            } else if(failMessage.contains("replacement-adds-unconfirmed")) {
+                AppServices.showErrorDialog("Error broadcasting transaction", "The replacement transaction adds an unconfirmed input, which the server's node does not accept. " +
+                        "Exclude the unconfirmed input and try again.");
             } else {
                 AppServices.showErrorDialog("Error broadcasting transaction", "The server returned an error when broadcasting the transaction. The server response is contained in the log (See Help > Show Log File).");
             }

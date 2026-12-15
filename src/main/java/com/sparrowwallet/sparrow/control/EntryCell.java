@@ -275,14 +275,21 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
             vSize += changeOutput.getLength();
         }
         double inputSize = tx.getInputs().get(0).getLength() + (tx.getInputs().get(0).hasWitness() ? (double)tx.getInputs().get(0).getWitness().getLength() / Transaction.WITNESS_SCALE_FACTOR : 0);
-        List<TxoFilter> txoFilters = List.of(new ExcludeTxoFilter(utxos), new SpentTxoFilter(blockTransaction.getHash()), new FrozenTxoFilter(), new CoinbaseTxoFilter(transactionEntry.getWallet()));
+        Set<Sha256Hash> descendantTxids = transactionEntry.getWallet().getUnconfirmedDescendantTxids(blockTransaction.getHash());
+        List<TxoFilter> txoFilters = List.of(new ExcludeTxoFilter(utxos), new SpentTxoFilter(blockTransaction.getHash(), descendantTxids), new FrozenTxoFilter(),
+                new CoinbaseTxoFilter(transactionEntry.getWallet()));
         double feeRate = blockTransaction.getFeeRate() == null ? AppServices.getMinimumRelayFeeRate() : blockTransaction.getFeeRate();
         List<OutputGroup> outputGroups = transactionEntry.getWallet().getGroupedUtxos(txoFilters, feeRate, AppServices.getMinimumRelayFeeRate(), Config.get().isGroupByAddress())
                 .stream().filter(outputGroup -> outputGroup.getEffectiveValue() >= 0).collect(Collectors.toList());
         Collections.shuffle(outputGroups, SECURE_RANDOM);
+        //An unconfirmed UTXO brings its unconfirmed ancestors into the replacement, which nodes may refuse, so add confirmed UTXOs first
+        outputGroups.sort(Comparator.comparing(outputGroup -> outputGroup.getDepth() <= 0));
 
         //Replacement tx fees must also cover the fees of the unconfirmed wallet transactions spending its outputs, which are replaced along with it
-        long descendantFees = getUnconfirmedDescendantFees(transactionEntry.getWallet(), walletTxos.keySet(), blockTransaction.getHash(), new HashSet<>());
+        //A descendant whose fee is unknown adds nothing, so the total is a lower bound, but the descendants spending it are replaced all the same
+        long descendantFees = descendantTxids.stream().map(txid -> transactionEntry.getWallet().getWalletTransaction(txid))
+                .filter(descendant -> descendant != null && descendant.getFee() != null).mapToLong(BlockTransaction::getFee).sum();
+        boolean addsInputs = false;
         while((double)(changeTotal - descendantFees) / vSize < getMaxFeeRate() && !outputGroups.isEmpty() && !cancelTransaction && !consolidationTransaction && safeToAddInputsOrOutputs) {
             //If there is insufficient change output, include another random output group so the fee can be increased
             OutputGroup outputGroup = outputGroups.remove(0);
@@ -291,16 +298,11 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
                 changeTotal += utxo.getValue();
                 vSize += inputSize;
             }
+            addsInputs = true;
         }
 
-        Long fee = blockTransaction.getFee();
-        if(fee != null) {
-            fee += descendantFees;
-
-            //Replacement tx fees must be greater than the original tx fees by its minimum relay cost
-            fee += (long)Math.ceil(vSize * AppServices.getMinimumRelayFeeRate());
-        }
-        Long rbfFee = fee;
+        Long rbfFee = blockTransaction.getFee() == null ? null : TransactionEntry.getReplacementFee(blockTransaction.getFee() + descendantFees,
+                TransactionEntry.getReplacedFeeRate(transactionEntry.getWallet(), blockTransaction, descendantTxids), vSize, addsInputs, AppServices.getMinimumRelayFeeRate());
 
         List<TransactionOutput> externalOutputs = new ArrayList<>(blockTransaction.getTransaction().getOutputs());
         externalOutputs.removeAll(ourOutputs);
@@ -364,25 +366,6 @@ public class EntryCell extends TreeTableCell<Entry, Entry> implements Confirmati
         }
 
         return AppServices.getTargetBlockFeeRates().values().iterator().next();
-    }
-
-    private static long getUnconfirmedDescendantFees(Wallet wallet, Collection<BlockTransactionHashIndex> walletTxos, Sha256Hash txid, Set<Sha256Hash> visited) {
-        long fees = 0;
-        for(BlockTransactionHashIndex txo : walletTxos) {
-            if(txo.getHash().equals(txid) && txo.getSpentBy() != null && visited.add(txo.getSpentBy().getHash())) {
-                BlockTransaction child = wallet.getWalletTransaction(txo.getSpentBy().getHash());
-                if(child == null || child.getHeight() <= 0) {
-                    //A descendant whose fee is unknown adds nothing, so the total is a lower bound, but the descendants spending it are replaced all the same
-                    if(child != null && child.getFee() != null) {
-                        fees += child.getFee();
-                    }
-
-                    fees += getUnconfirmedDescendantFees(wallet, walletTxos, txo.getSpentBy().getHash(), visited);
-                }
-            }
-        }
-
-        return fees;
     }
 
     private static void createCpfp(TransactionEntry transactionEntry) {

@@ -3,6 +3,7 @@ package com.sparrowwallet.sparrow.wallet;
 import com.google.common.eventbus.Subscribe;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.protocol.HashIndex;
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.TransactionInput;
 import com.sparrowwallet.drongo.protocol.TransactionOutput;
 import com.sparrowwallet.drongo.wallet.*;
@@ -107,6 +108,56 @@ public class TransactionEntry extends Entry implements Comparable<TransactionEnt
         }
 
         return label;
+    }
+
+    /**
+     * The default fee of a replacement of a transaction. It exceeds the fees of the transactions replaced by the relay cost of the replacement and, where the
+     * replacement adds inputs, pays at least the fee rate of what it replaces over the larger size, since nodes also require a higher fee rate.
+     *
+     * @param replacedFees the fees of the transaction replaced and of its unconfirmed descendants, which are replaced along with it
+     * @param replacedFeeRate the fee rate to improve on, from {@link #getReplacedFeeRate(Wallet, BlockTransaction, Set)}
+     * @param replacementVSize the estimated virtual size of the replacement
+     * @param addsInputs whether the replacement adds inputs to those of the transaction replaced
+     * @param minRelayFeeRate the minimum relay fee rate
+     */
+    public static long getReplacementFee(long replacedFees, double replacedFeeRate, double replacementVSize, boolean addsInputs, double minRelayFeeRate) {
+        long fee = addsInputs ? Math.max(replacedFees, (long)Math.ceil(replacedFeeRate * replacementVSize)) : replacedFees;
+        return fee + (long)Math.ceil(replacementVSize * minRelayFeeRate);
+    }
+
+    /**
+     * The highest fee rate of a transaction mined together with some of its unconfirmed descendants: alone, with each descendant and the ancestors it needs, or
+     * with all of them. A descendant paying a higher rate raises the rate a replacement must pay. Descendants without a known fee are left out.
+     *
+     * @param wallet the wallet holding the transaction
+     * @param blockTransaction the transaction replaced, with a known fee
+     * @param descendantTxids the txids of its unconfirmed descendants
+     */
+    public static double getReplacedFeeRate(Wallet wallet, BlockTransaction blockTransaction, Set<Sha256Hash> descendantTxids) {
+        Map<Sha256Hash, BlockTransaction> descendants = descendantTxids.stream().map(wallet::getWalletTransaction)
+                .filter(descendant -> descendant != null && descendant.getTransaction() != null && descendant.getFee() != null)
+                .collect(Collectors.toMap(BlockTransaction::getHash, descendant -> descendant));
+
+        double feeRate = Math.max(getFeeRate(blockTransaction, Collections.emptyList()), getFeeRate(blockTransaction, descendants.values()));
+        for(Sha256Hash txid : descendants.keySet()) {
+            Set<Sha256Hash> packageTxids = new HashSet<>();
+            Deque<Sha256Hash> pending = new ArrayDeque<>(List.of(txid));
+            while(!pending.isEmpty()) {
+                Sha256Hash next = pending.pop();
+                if(descendants.containsKey(next) && packageTxids.add(next)) {
+                    descendants.get(next).getSpending().forEach(spending -> pending.push(spending.getHash()));
+                }
+            }
+            feeRate = Math.max(feeRate, getFeeRate(blockTransaction, packageTxids.stream().map(descendants::get).toList()));
+        }
+
+        return feeRate;
+    }
+
+    private static double getFeeRate(BlockTransaction blockTransaction, Collection<BlockTransaction> descendants) {
+        long fees = blockTransaction.getFee() + descendants.stream().mapToLong(BlockTransaction::getFee).sum();
+        double vSize = blockTransaction.getTransaction().getVirtualSize() + descendants.stream().mapToDouble(descendant -> descendant.getTransaction().getVirtualSize()).sum();
+        return fees / vSize;
     }
 
     @Override

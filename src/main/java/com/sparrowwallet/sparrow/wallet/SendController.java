@@ -733,6 +733,8 @@ public class SendController extends WalletFormController implements Initializabl
                             List<OutputGroup> outputGroups = wallet.getGroupedUtxos(filters, params.feeRate(), AppServices.getMinimumRelayFeeRate(), Config.get().isGroupByAddress())
                                     .stream().filter(outputGroup -> outputGroup.getEffectiveValue() >= 0).collect(Collectors.toList());
                             Collections.shuffle(outputGroups, SECURE_RANDOM);
+                            //An unconfirmed UTXO brings its unconfirmed ancestors into the replacement, which nodes may refuse, so add confirmed UTXOs first
+                            outputGroups.sort(Comparator.comparing(outputGroup -> outputGroup.getDepth() <= 0));
 
                             while(!outputGroups.isEmpty() && presetUtxoSelector.getPresetUtxos().stream().mapToLong(BlockTransactionHashIndex::getValue).sum() < e.getTargetValue()) {
                                 OutputGroup outputGroup = outputGroups.removeFirst();
@@ -769,7 +771,9 @@ public class SendController extends WalletFormController implements Initializabl
     }
 
     private List<TxoFilter> getTxoFilters() {
-        SpentTxoFilter spentTxoFilter = new SpentTxoFilter(replacedTransactionProperty.get() == null ? null : replacedTransactionProperty.get().getHash());
+        BlockTransaction replacedTransaction = replacedTransactionProperty.get();
+        SpentTxoFilter spentTxoFilter = replacedTransaction == null ? new SpentTxoFilter() :
+                new SpentTxoFilter(replacedTransaction.getHash(), getWalletForm().getWallet().getUnconfirmedDescendantTxids(replacedTransaction.getHash()));
 
         TxoFilter txoFilter = txoFilterProperty.get();
         if(txoFilter != null) {
@@ -1643,9 +1647,14 @@ public class SendController extends WalletFormController implements Initializabl
                 utxoSelectorProperty.set(presetUtxoSelector);
                 updateTransaction(true);
             } else if(utxoSelector instanceof PresetUtxoSelector existingUtxoSelector) {
-                PresetUtxoSelector presetUtxoSelector = new PresetUtxoSelector(new ArrayList<>(existingUtxoSelector.getPresetUtxos()), new ArrayList<>(existingUtxoSelector.getExcludedUtxos()));
-                presetUtxoSelector.getPresetUtxos().remove(event.getUtxo());
+                PresetUtxoSelector presetUtxoSelector = existingUtxoSelector.copy();
+                //The UTXO shown may have confirmed since it was preset, so remove it by outpoint
+                presetUtxoSelector.getPresetUtxos().removeIf(utxo -> utxo.getHash().equals(event.getUtxo().getHash()) && utxo.getIndex() == event.getUtxo().getIndex());
                 presetUtxoSelector.getExcludedUtxos().add(event.getUtxo());
+                if(replacedTransaction != null && !spendsInputOf(replacedTransaction, presetUtxoSelector.getPresetUtxos())) {
+                    AppServices.showErrorDialog("Cannot Exclude Input", "A replacement transaction must spend at least one input of the transaction it replaces.");
+                    return;
+                }
                 utxoSelectorProperty.set(presetUtxoSelector);
                 updateTransaction(replacedTransactionProperty.get() == null);
             } else {
@@ -1659,6 +1668,10 @@ public class SendController extends WalletFormController implements Initializabl
                 updateTransaction();
             }
         }
+    }
+
+    static boolean spendsInputOf(BlockTransaction replacedTransaction, Collection<BlockTransactionHashIndex> utxos) {
+        return utxos.stream().anyMatch(utxo -> replacedTransaction.getSpending().contains(new HashIndex(utxo.getHash(), utxo.getIndex())));
     }
 
     @Subscribe
@@ -1687,8 +1700,14 @@ public class SendController extends WalletFormController implements Initializabl
                     return;
                 }
 
-                PresetUtxoSelector presetUtxoSelector = new PresetUtxoSelector(new ArrayList<>(existingUtxoSelector.getPresetUtxos()), new ArrayList<>(existingUtxoSelector.getExcludedUtxos()));
+                PresetUtxoSelector presetUtxoSelector = existingUtxoSelector.copy();
                 presetUtxoSelector.getPresetUtxos().removeAll(frozenPresetUtxos);
+                if(replacedTransaction != null && !spendsInputOf(replacedTransaction, presetUtxoSelector.getPresetUtxos())) {
+                    //A replacement must spend an input of the transaction it replaces, so clear it rather than rebuild it
+                    clear(null);
+                    return;
+                }
+
                 utxoSelectorProperty.set(presetUtxoSelector);
                 updateTransaction(replacedTransaction == null);
             } else {

@@ -23,12 +23,14 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.sparrowwallet.sparrow.wallet.WalletTransactionsEntryTest.testWallet;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The payments of a transaction that replaces another keep the labels of the payments replaced.
+ * The payments of a transaction that replaces another keep the labels of the payments replaced, and its default fee pays enough for nodes to accept it.
  */
 public class TransactionEntryTest {
     private static final String EXTERNAL_ADDRESS = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -181,6 +183,66 @@ public class TransactionEntryTest {
         wallet.setExternalOutputLabel(new HashIndex(transaction.getTxId(), 1), "Alice");
         assertEquals("Alice (Replaced By Fee)", transactionEntry.getReplacementLabel(paymentOutputs, paymentOutputs.get(0)));
         assertEquals("Savings (Replaced By Fee)", transactionEntry.getReplacementLabel(paymentOutputs, paymentOutputs.get(1)));
+    }
+
+    @Test
+    public void replacementAddingInputsPaysAtLeastTheFeeRateOfTheTransaction() {
+        //189 vB at 138 sats, one input and a change output added to 288 vB, at a relay fee rate of 0.2 sats/vB
+        long fee = TransactionEntry.getReplacementFee(138, 138d / 189, 288, true, 0.2);
+        assertEquals(269, fee);
+        assertTrue((double)fee / 288 > 138d / 189 + 0.2);
+
+        //141 vB at 10 sats/vB, 99 vB added at a relay fee rate of 1 sat/vB
+        assertEquals(2400 + 240, TransactionEntry.getReplacementFee(1410, 10.0, 240, true, 1.0));
+        //The fees of the descendants replaced with it exceed the fee rate over the new size
+        assertEquals(3000 + 240, TransactionEntry.getReplacementFee(3000, 10.0, 240, true, 1.0));
+    }
+
+    @Test
+    public void replacementAddingInputsPaysAtLeastTheFeeRateOfAHigherRateChild() throws Exception {
+        Wallet wallet = testWallet();
+        Transaction parent = spend(FUNDING_TXID, 0, 2);
+        Transaction child = spend(parent.getTxId(), 0, 1);
+        Transaction grandchild = spend(child.getTxId(), 0, 3);
+        Transaction lowChild = spend(parent.getTxId(), 1, 1);
+        double parentVSize = parent.getVirtualSize();
+        double childVSize = child.getVirtualSize();
+
+        BlockTransaction parentTransaction = new BlockTransaction(parent.getTxId(), 0, null, (long)parentVSize, parent);
+        wallet.updateTransactions(Map.of(parent.getTxId(), parentTransaction,
+                child.getTxId(), new BlockTransaction(child.getTxId(), 0, null, (long)childVSize * 100, child),
+                grandchild.getTxId(), new BlockTransaction(grandchild.getTxId(), 0, null, (long)grandchild.getVirtualSize(), grandchild),
+                lowChild.getTxId(), new BlockTransaction(lowChild.getTxId(), 0, null, 1L, lowChild)));
+
+        //A child paying 100 sats/vB raises the rate to that of the two together, which a low rate grandchild does not lower, nor does a low rate child
+        double packageFeeRate = (parentVSize + childVSize * 100) / (parentVSize + childVSize);
+        assertEquals(1.0, TransactionEntry.getReplacedFeeRate(wallet, parentTransaction, Set.of()), 0.0001);
+        assertEquals(1.0, TransactionEntry.getReplacedFeeRate(wallet, parentTransaction, Set.of(lowChild.getTxId())), 0.0001);
+        assertEquals(packageFeeRate, TransactionEntry.getReplacedFeeRate(wallet, parentTransaction, Set.of(child.getTxId(), grandchild.getTxId(), lowChild.getTxId())), 0.0001);
+
+        //Inputs are added to a replacement larger than the transaction and its child together
+        double replacementVSize = parentVSize + childVSize + 100;
+        long replacedFees = (long)parentVSize + (long)childVSize * 100 + (long)grandchild.getVirtualSize() + 1;
+        long fee = TransactionEntry.getReplacementFee(replacedFees, packageFeeRate, replacementVSize, true, 1.0);
+        assertTrue(fee / replacementVSize >= packageFeeRate + 1.0);
+        assertTrue(fee >= replacedFees + replacementVSize);
+    }
+
+    @Test
+    public void replacementWithoutAddedInputsPaysTheFeeAndItsRelayCost() {
+        assertEquals(1410 + 141, TransactionEntry.getReplacementFee(1410, 10.0, 141, false, 1.0));
+        assertEquals(1410 + 300 + 172, TransactionEntry.getReplacementFee(1410 + 300, 10.0, 172, false, 1.0));
+        assertEquals(138 + 38, TransactionEntry.getReplacementFee(138, 138d / 189, 189, false, 0.2));
+    }
+
+    private static Transaction spend(Sha256Hash txid, long index, int outputs) {
+        Transaction transaction = new Transaction();
+        transaction.addInput(txid, index, new Script(new byte[0]));
+        for(int i = 0; i < outputs; i++) {
+            transaction.addOutput(10_000, new Script(new byte[22]));
+        }
+
+        return transaction;
     }
 
     private static String replacementLabel(TransactionEntry transactionEntry, int paymentIndex) {
