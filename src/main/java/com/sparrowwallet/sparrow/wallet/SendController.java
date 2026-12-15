@@ -297,6 +297,7 @@ public class SendController extends WalletFormController implements Initializabl
         targetBlocks.setMax(TARGET_BLOCKS_RANGE.size() - 1);
         targetBlocks.setMajorTickUnit(1);
         targetBlocks.setMinorTickCount(0);
+        targetBlocks.setBlockIncrement(1);
         targetBlocks.setLabelFormatter(new StringConverter<Double>() {
             @Override
             public String toString(Double object) {
