@@ -3468,7 +3468,7 @@ public class ElectrumServer {
                 return new ServerCapability(true, true, true);
             }
 
-            if(server.startsWith("/libbitcoin:")) {
+            if(server.contains("libbitcoin")) {
                 return new ServerCapability(true, true, true);
             }
 
