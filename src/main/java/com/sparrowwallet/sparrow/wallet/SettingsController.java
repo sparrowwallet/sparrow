@@ -18,7 +18,6 @@ import com.sparrowwallet.sparrow.control.*;
 import com.sparrowwallet.sparrow.event.*;
 import com.sparrowwallet.sparrow.io.Config;
 import com.sparrowwallet.sparrow.io.Storage;
-import com.sparrowwallet.sparrow.io.StorageException;
 import com.sparrowwallet.sparrow.io.bbqr.BBQR;
 import com.sparrowwallet.sparrow.io.bbqr.BBQRType;
 import com.sparrowwallet.sparrow.net.ElectrumServer;
@@ -272,7 +271,7 @@ public class SettingsController extends WalletFormController implements Initiali
             if(walletForm.getWallet().getPolicyType() == PolicyType.SINGLE_SP && walletForm.getWallet().getBirthDate() == null && walletForm.getStorage().getEncryptionPubKey() == null) {
                 walletForm.getWallet().setBirthDate(new Date());
             }
-            saveWallet(false, false, false);
+            saveWallet(walletForm.getStorage().getEncryptionPubKey(), null, false, false);
 
             Wallet wallet = walletForm.getWallet();
             if(wallet.getPolicyType() == PolicyType.MULTI_HD && wallet.getDefaultPolicy().getNumSignaturesRequired() < wallet.getKeystores().size() && addressChange) {
@@ -545,6 +544,9 @@ public class SettingsController extends WalletFormController implements Initiali
             return;
         }
 
+        //The password may have been changed in the settings of another account
+        ((SettingsWalletForm)walletForm).updateKeystoreEncryption();
+
         boolean rederive = false;
         for(Keystore keystore : editedWallet.getKeystores()) {
             Optional<Keystore> optExisting = walletForm.getWallet().getKeystores().stream()
@@ -652,7 +654,7 @@ public class SettingsController extends WalletFormController implements Initiali
         if(optApply.isPresent() && optApply.get() && walletForm.getWallet().isValid()) {
             revert.setDisable(true);
             apply.setDisable(true);
-            saveWallet(false, true, false);
+            saveWallet(walletForm.getStorage().getEncryptionPubKey(), null, true, false);
         }
     }
 
@@ -718,7 +720,12 @@ public class SettingsController extends WalletFormController implements Initiali
                             discoveryWallet.decrypt(key);
                             ElectrumServer.AccountDiscoveryService accountDiscoveryService = new ElectrumServer.AccountDiscoveryService(discoveryWallet, standardAccounts);
                             accountDiscoveryService.setOnSucceeded(event -> {
-                                masterWallet.decrypt(key);
+                                if(!((SettingsWalletForm)walletForm).decryptMasterWallet(masterWallet, ECKey.fromPublicOnly(encryptionFullKey), key)) {
+                                    key.clear();
+                                    AppServices.showErrorDialog("Password Changed", "The wallet password was changed while discovering accounts, so none were added. Try again.");
+                                    return;
+                                }
+
                                 addAndEncryptAccounts(masterWallet, accountDiscoveryService.getValue(), key);
                                 if(accountDiscoveryService.getValue().isEmpty()) {
                                     AppServices.showAlertDialog("No Accounts Found", "No new accounts with existing transactions were found. " +
@@ -846,7 +853,6 @@ public class SettingsController extends WalletFormController implements Initiali
                 if(!storage.isPersisted(childWallet)) {
                     try {
                         storage.saveWallet(childWallet);
-                        EventManager.get().post(new NewChildWalletSavedEvent(storage, masterWallet, childWallet));
                     } catch(Exception e) {
                         log.error("Error saving wallet", e);
                         AppServices.showErrorDialog("Error saving wallet " + childWallet.getName(), e.getMessage());
@@ -934,13 +940,6 @@ public class SettingsController extends WalletFormController implements Initiali
     public void childWalletsAdded(ChildWalletsAddedEvent event) {
         if(event.getMasterWalletId().equals(walletForm.getWalletId())) {
             setInputFieldsDisabled(true);
-        }
-    }
-
-    @Subscribe
-    public void newChildWalletSaved(NewChildWalletSavedEvent event) {
-        if(event.getMasterWalletId().equals(walletForm.getMasterWalletId())) {
-            ((SettingsWalletForm)walletForm).childWalletSaved(event.getChildWallet());
         }
     }
 
@@ -1034,9 +1033,10 @@ public class SettingsController extends WalletFormController implements Initiali
         return optResponse.isPresent() && optResponse.get() == ButtonType.OK;
     }
 
+    //Saves the wallet given the current key of the wallet file, and to change the password the existing key to decrypt the keystores with, which is cleared once the save completes
     //Returns true if the wallet save was initiated, and false if it was abandoned without any change to the wallet or its storage
-    private boolean saveWallet(boolean changePassword, boolean suggestChangePassword, boolean deleteBackups) {
-        ECKey existingPubKey = walletForm.getStorage().getEncryptionPubKey();
+    private boolean saveWallet(ECKey existingPubKey, Key existingKey, boolean suggestChangePassword, boolean deleteBackups) {
+        boolean changePassword = (existingKey != null);
 
         WalletPasswordDialog.PasswordRequirement requirement;
         if(changePassword) {
@@ -1082,14 +1082,17 @@ public class SettingsController extends WalletFormController implements Initiali
 
             if(password.get().length() == 0 && requirement != WalletPasswordDialog.PasswordRequirement.UPDATE_SET) {
                 try {
-                    walletForm.getStorage().setEncryptionPubKey(Storage.NO_PASSWORD_KEY, deleteBackups);
-                    walletForm.saveAndRefresh();
+                    ((SettingsWalletForm)walletForm).changeEncryptionAndSave(existingPubKey, existingKey, Storage.NO_PASSWORD_KEY, null, deleteBackups);
                     EventManager.get().post(new RequestOpenWalletsEvent());
-                } catch (IOException | StorageException e) {
+                } catch (Exception e) {
                     log.error("Error saving wallet", e);
                     AppServices.showErrorDialog("Error saving wallet", e.getMessage());
                     revert.setDisable(false);
                     apply.setDisable(false);
+                } finally {
+                    if(existingKey != null) {
+                        existingKey.clear();
+                    }
                 }
             } else {
                 Storage.KeyDerivationService keyDerivationService = new Storage.KeyDerivationService(walletForm.getStorage(), password.get());
@@ -1111,35 +1114,15 @@ public class SettingsController extends WalletFormController implements Initiali
 
                         key = new Key(encryptionFullKey.getPrivKeyBytes(), walletForm.getStorage().getKeyDeriver().getSalt(), EncryptionType.Deriver.ARGON2);
 
-                        Wallet masterWallet = walletForm.getWallet().isMasterWallet() ? walletForm.getWallet() : walletForm.getWallet().getMasterWallet();
                         if(dlg.isChangePassword()) {
-                            masterWallet.decrypt(key);
-                            for(Wallet childWallet : masterWallet.getChildWallets()) {
-                                if(!childWallet.isNested()) {
-                                    childWallet.decrypt(key);
-                                }
-                            }
-
-                            //If a new password is not provided, re-encrypt with the existing key rather than leaving the wallet decrypted for the session
-                            if(!saveWallet(true, false, dlg.isDeleteBackups())) {
-                                masterWallet.encrypt(key);
-                                for(Wallet childWallet : masterWallet.getChildWallets()) {
-                                    if(!childWallet.isNested()) {
-                                        childWallet.encrypt(key);
-                                    }
-                                }
+                            //The wallet stays encrypted with the existing key until a new password is provided
+                            if(saveWallet(encryptionPubKey, key, false, dlg.isDeleteBackups())) {
+                                key = null;
                             }
                             return;
                         }
 
-                        masterWallet.encrypt(key);
-                        for(Wallet childWallet : masterWallet.getChildWallets()) {
-                            if(!childWallet.isNested()) {
-                                childWallet.encrypt(key);
-                            }
-                        }
-                        walletForm.getStorage().setEncryptionPubKey(encryptionPubKey, deleteBackups || dlg.isDeleteBackups());
-                        walletForm.saveAndRefresh();
+                        ((SettingsWalletForm)walletForm).changeEncryptionAndSave(existingPubKey, existingKey, encryptionPubKey, key, deleteBackups || dlg.isDeleteBackups());
                         EventManager.get().post(new RequestOpenWalletsEvent());
                     } catch (Exception e) {
                         log.error("Error saving wallet", e);
@@ -1150,10 +1133,16 @@ public class SettingsController extends WalletFormController implements Initiali
                         if(key != null) {
                             key.clear();
                         }
+                        if(existingKey != null) {
+                            existingKey.clear();
+                        }
                     }
                 });
                 keyDerivationService.setOnFailed(workerStateEvent -> {
                     EventManager.get().post(new StorageEvent(walletForm.getWalletId(), TimedEvent.Action.END, "Failed"));
+                    if(existingKey != null) {
+                        existingKey.clear();
+                    }
                     AppServices.showErrorDialog("Error saving wallet", keyDerivationService.getException().getMessage());
                     revert.setDisable(false);
                     apply.setDisable(false);

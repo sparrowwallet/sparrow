@@ -1,5 +1,7 @@
 package com.sparrowwallet.sparrow.wallet;
 
+import com.sparrowwallet.drongo.crypto.ECKey;
+import com.sparrowwallet.drongo.crypto.Key;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
@@ -90,7 +92,13 @@ public class SettingsWalletForm extends WalletForm {
 
     @Override
     public void saveAndRefresh() throws IOException, StorageException {
-        Wallet pastWallet = wallet.copy();
+        saveAndRefresh(getStorage().getEncryptionPubKey(), false);
+    }
+
+    private void saveAndRefresh(ECKey encryptionPubKey, boolean deleteBackups) throws IOException, StorageException {
+        //The history of the open wallets may be updated while it is read, which fails, so all that is needed of it is read before the key of the file is set
+        Wallet pastWallet = copyWallet(wallet);
+        Wallet pastMasterWallet = pastWallet.isMasterWallet() ? pastWallet : pastWallet.getMasterWallet();
 
         if(isRefreshNecessary(wallet, walletCopy)) {
             boolean addressChange = isAddressChange();
@@ -104,6 +112,7 @@ public class SettingsWalletForm extends WalletForm {
             walletCopy.clearNodes(wallet);
 
             //Retrieve master or child wallets from current active wallet before overwriting
+            Wallet existingWallet = wallet;
             Wallet masterWallet = wallet.isMasterWallet() ? null : wallet.getMasterWallet();
             Integer childIndex = wallet.isMasterWallet() ? null : wallet.getMasterWallet().getChildWallets().indexOf(wallet);
             List<Wallet> childWallets = wallet.getChildWallets();
@@ -120,13 +129,31 @@ public class SettingsWalletForm extends WalletForm {
                 masterWallet.getChildWallets().set(childIndex, wallet);
             }
 
-            save();
+            ECKey existingPubKey = getStorage().getEncryptionPubKey();
+            getStorage().setEncryptionPubKey(encryptionPubKey, deleteBackups);
+
+            try {
+                save();
+            } catch(IOException | StorageException | RuntimeException e) {
+                //The other wallets in the file are still encrypted with the existing key, so it remains the key of the file
+                wallet = existingWallet;
+                if(wallet.isMasterWallet()) {
+                    wallet.getChildWallets().forEach(childWallet -> childWallet.setMasterWallet(wallet));
+                } else if(masterWallet != null && childIndex != null) {
+                    masterWallet.getChildWallets().set(childIndex, wallet);
+                }
+
+                getStorage().setEncryptionPubKey(existingPubKey);
+                throw e;
+            }
 
             EventManager.get().post(new WalletAddressesChangedEvent(wallet, addressChange ? null : pastWallet, getWalletId()));
 
             //A password changed along with a change needing a refresh must still reach the keystores the save above does not write
-            postEncryptionChangedKeystores();
+            postEncryptionChangedKeystores(pastMasterWallet);
         } else {
+            getStorage().setEncryptionPubKey(encryptionPubKey, deleteBackups);
+
             List<Keystore> labelChangedKeystores = getLabelChangedKeystores(wallet, walletCopy);
             if(!labelChangedKeystores.isEmpty()) {
                 EventManager.get().post(new KeystoreLabelsChangedEvent(wallet, pastWallet, getWalletId(), labelChangedKeystores));
@@ -136,7 +163,7 @@ public class SettingsWalletForm extends WalletForm {
                 EventManager.get().post(new WalletWatchLastChangedEvent(wallet, pastWallet, getWalletId(), walletCopy.getWatchLast()));
             }
 
-            List<Keystore> encryptionChangedKeystores = postEncryptionChangedKeystores();
+            List<Keystore> encryptionChangedKeystores = postEncryptionChangedKeystores(pastMasterWallet);
 
             if(labelChangedKeystores.isEmpty() && encryptionChangedKeystores.isEmpty()) {
                 //Can only be a wallet password change on a wallet without private keys
@@ -146,12 +173,12 @@ public class SettingsWalletForm extends WalletForm {
     }
 
     //Posts the keystores of the master wallet and its accounts whose encryption the copy changed, returning those of the master wallet
-    private List<Keystore> postEncryptionChangedKeystores() {
+    private List<Keystore> postEncryptionChangedKeystores(Wallet pastMasterWallet) {
         Wallet masterWallet = getMasterWallet();
         Wallet masterWalletCopy = walletCopy.isMasterWallet() ? walletCopy : walletCopy.getMasterWallet();
         List<Keystore> encryptionChangedKeystores = getEncryptionChangedKeystores(masterWallet, masterWalletCopy);
         if(!encryptionChangedKeystores.isEmpty()) {
-            EventManager.get().post(new KeystoreEncryptionChangedEvent(masterWallet, masterWallet.copy(), getStorage().getWalletId(masterWallet), encryptionChangedKeystores));
+            EventManager.get().post(new KeystoreEncryptionChangedEvent(masterWallet, pastMasterWallet, getStorage().getWalletId(masterWallet), encryptionChangedKeystores));
         }
 
         for(Wallet childWallet : masterWallet.getChildWallets()) {
@@ -159,8 +186,8 @@ public class SettingsWalletForm extends WalletForm {
             if(childWalletCopy != null) {
                 List<Keystore> childEncryptionChangedKeystores = getEncryptionChangedKeystores(childWallet, childWalletCopy);
                 if(!childEncryptionChangedKeystores.isEmpty()) {
-                    EventManager.get().post(new KeystoreEncryptionChangedEvent(childWallet, childWallet.copy(), getStorage().getWalletId(childWallet),
-                            childEncryptionChangedKeystores));
+                    EventManager.get().post(new KeystoreEncryptionChangedEvent(childWallet, pastMasterWallet.getChildWallet(childWallet.getName()),
+                            getStorage().getWalletId(childWallet), childEncryptionChangedKeystores));
                 }
             }
         }
@@ -302,14 +329,108 @@ public class SettingsWalletForm extends WalletForm {
         return changedKeystores;
     }
 
-    public void childWalletSaved(Wallet childWallet) {
-        //Update the child wallets for the master wallet of the local walletCopy to ensure all KeystoreEncryptionChangedEvents are posted
+    /**
+     * Changes the encryption of the copies held here of all the wallets in the wallet file, and saves them with the key given. The copies are first brought up to date
+     * with the open wallets, as accounts may have been added and other settings saved since they were taken. Doing so would undo a decryption already made, so both keys
+     * are provided together. If an exception is thrown the open wallets, the settings edited here and the key of the file are as they were.
+     *
+     * @param existingPubKey the key of the wallet file when the password was requested
+     * @param existingKey the key to decrypt the keystores with if the password is being changed, otherwise null
+     * @param newPubKey the key to save the wallet file with
+     * @param newKey the key to encrypt the keystores with, or null for no password
+     */
+    public void changeEncryptionAndSave(ECKey existingPubKey, Key existingKey, ECKey newPubKey, Key newKey, boolean deleteBackups) throws IOException, StorageException {
+        if(!Objects.equals(existingPubKey, getStorage().getEncryptionPubKey())) {
+            throw new StorageException("The wallet password was changed elsewhere while it was being entered here. Apply the change again.");
+        }
+
+        updateKeystoreEncryption();
+        updateOtherWallets();
+
         Wallet masterWalletCopy = walletCopy.isMasterWallet() ? walletCopy : walletCopy.getMasterWallet();
-        Wallet childWalletCopy = masterWalletCopy.getChildWallet(childWallet.getName());
-        if(childWalletCopy == null) {
-            childWalletCopy = childWallet.copy();
-            childWalletCopy.setMasterWallet(masterWalletCopy);
-            masterWalletCopy.getChildWallets().add(childWalletCopy);
+        List<Wallet> walletCopies = masterWalletCopy.getAllWallets();
+        List<Keystore> existingKeystores = walletCopy.getKeystores().stream().map(Keystore::copy).toList();
+        try {
+            if(existingKey != null) {
+                walletCopies.forEach(copy -> copy.decrypt(existingKey));
+            }
+
+            if(newKey != null) {
+                walletCopies.forEach(copy -> copy.encrypt(newKey));
+            }
+
+            saveAndRefresh(newPubKey, deleteBackups);
+        } catch(IOException | StorageException | RuntimeException e) {
+            //A seed imported here is not yet in the open wallet, so cannot be taken from it when another password is given
+            for(int i = 0; i < existingKeystores.size(); i++) {
+                walletCopy.getKeystores().get(i).setSeed(existingKeystores.get(i).getSeed());
+                walletCopy.getKeystores().get(i).setMasterPrivateExtendedKey(existingKeystores.get(i).getMasterPrivateExtendedKey());
+            }
+            updateOtherWallets();
+            throw e;
+        }
+    }
+
+    /**
+     * Decrypts the open master wallet with a key derived earlier, unless the password of the wallet file has been changed since. Encrypting with that key again would then leave
+     * the wallet encrypted with a key that is not that of the file.
+     *
+     * @return true if the wallet was decrypted
+     */
+    public boolean decryptMasterWallet(Wallet masterWallet, ECKey encryptionPubKey, Key key) {
+        if(!encryptionPubKey.equals(getStorage().getEncryptionPubKey())) {
+            return false;
+        }
+
+        masterWallet.decrypt(key);
+        return true;
+    }
+
+    /**
+     * Takes the seeds and master private keys of the open wallet as they are now encrypted, leaving any imported here and not yet saved. The keystores may have been reordered
+     * here, so each is matched by its master fingerprint.
+     */
+    public void updateKeystoreEncryption() {
+        for(Keystore keystoreCopy : walletCopy.getKeystores()) {
+            for(Keystore keystore : wallet.getKeystores()) {
+                if(hasSameSeed(keystore, keystoreCopy)) {
+                    keystoreCopy.setSeed(keystore.getSeed().copy());
+                    break;
+                } else if(hasSameMasterPrivateExtendedKey(keystore, keystoreCopy)) {
+                    keystoreCopy.setMasterPrivateExtendedKey(keystore.getMasterPrivateExtendedKey().copy());
+                    break;
+                }
+            }
+        }
+    }
+
+    private static boolean hasSameSeed(Keystore keystore, Keystore keystoreCopy) {
+        return keystore.hasSeed() && keystoreCopy.hasSeed() && keystore.getSeed().getType() == keystoreCopy.getSeed().getType() && hasSameMasterFingerprint(keystore, keystoreCopy);
+    }
+
+    private static boolean hasSameMasterPrivateExtendedKey(Keystore keystore, Keystore keystoreCopy) {
+        return keystore.hasMasterPrivateExtendedKey() && keystoreCopy.hasMasterPrivateExtendedKey() && hasSameMasterFingerprint(keystore, keystoreCopy);
+    }
+
+    private static boolean hasSameMasterFingerprint(Keystore keystore, Keystore keystoreCopy) {
+        return keystore.getKeyDerivation() != null && keystoreCopy.getKeyDerivation() != null && keystore.getKeyDerivation().getMasterFingerprint() != null
+                && keystore.getKeyDerivation().getMasterFingerprint().equals(keystoreCopy.getKeyDerivation().getMasterFingerprint());
+    }
+
+    //Takes new copies of the other wallets in the wallet file, keeping the copy of the wallet edited here
+    private void updateOtherWallets() {
+        if(walletCopy.isMasterWallet()) {
+            List<Wallet> childWalletCopies = new ArrayList<>();
+            for(Wallet childWallet : wallet.getChildWallets()) {
+                Wallet childWalletCopy = childWallet.copy();
+                childWalletCopy.setMasterWallet(walletCopy);
+                childWalletCopies.add(childWalletCopy);
+            }
+            walletCopy.setChildWallets(childWalletCopies);
+        } else {
+            Wallet masterWalletCopy = wallet.getMasterWallet().copy();
+            masterWalletCopy.getChildWallets().set(wallet.getMasterWallet().getChildWallets().indexOf(wallet), walletCopy);
+            walletCopy.setMasterWallet(masterWalletCopy);
         }
     }
 

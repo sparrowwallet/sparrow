@@ -137,8 +137,9 @@ public class DbPersistence implements Persistence {
 
     private Wallet masterWallet;
     private final Map<Wallet, DirtyPersistables> dirtyPersistablesMap = new HashMap<>();
+    private final Map<Wallet, List<Keystore>> encryptionKeystoresMap = new HashMap<>();     //must match the password of the file, which all its wallets share
     private ExecutorService updateExecutor;
-    private volatile ECKey passwordFailureKey;  //the storage key a failed password change was last reported for, by a full save or the update thread
+    private volatile ECKey passwordFailureKey;  //the storage key a failed password change was last reported for by the update thread
 
     public DbPersistence() {
         EventManager.get().register(this);
@@ -234,8 +235,7 @@ public class DbPersistence implements Persistence {
         File walletFile = storage.getWalletFile();
         walletFile = renameToDbFile(walletFile);
 
-        updatePasswordForSave(storage, null);
-        cleanAndAddWallet(storage, wallet, null);
+        updatePasswordAndAddWallet(storage, walletFile, wallet, null);
 
         return walletFile;
     }
@@ -245,24 +245,55 @@ public class DbPersistence implements Persistence {
         File walletFile = storage.getWalletFile();
         walletFile = renameToDbFile(walletFile);
 
-        boolean existing = walletFile.exists();
-        updatePasswordForSave(storage, encryptionPubKey);
-        cleanAndAddWallet(storage, wallet, getFilePassword(encryptionPubKey));
-        if(!existing) {
-            writeBinaryHeader(walletFile);
-        }
+        updatePasswordAndAddWallet(storage, walletFile, wallet, encryptionPubKey);
 
         return walletFile;
     }
 
-    private void updatePasswordForSave(Storage storage, ECKey encryptionPubKey) throws StorageException {
+    private void updatePasswordAndAddWallet(Storage storage, File walletFile, Wallet wallet, ECKey encryptionPubKey) throws IOException, StorageException {
+        boolean opened = (dataSource != null);
+        boolean existing = walletFile.exists();
+        String existingPassword = getDatasourcePassword();
+        String newPassword = getFilePassword(encryptionPubKey);
+        updatePassword(storage, newPassword);
+        passwordFailureKey = null;
+
         try {
-            updatePassword(storage, encryptionPubKey);
-            passwordFailureKey = null;
-        } catch(StorageException e) {
-            //The caller of a save reports this failure, so the update thread retrying the change does not report it again
-            passwordFailureKey = storage.getEncryptionPubKey();
+            cleanAndAddWallet(storage, wallet, newPassword);
+            if(newPassword != null && (!opened || !existing)) {
+                writeBinaryHeader(walletFile);
+            }
+        } catch(IOException | StorageException | RuntimeException e) {
+            if(opened) {
+                //The keystores of the other wallets in the file are still encrypted with its existing password
+                try {
+                    updatePassword(storage, existingPassword);
+                } catch(StorageException | RuntimeException ex) {
+                    e.addSuppressed(ex);
+                }
+            } else {
+                //A new wallet is saved again to a new file, which may be given another password
+                closeDataSource();
+                dataSource = null;
+                if(!existing && walletFile.exists() && !IOUtils.secureDelete(walletFile)) {
+                    log.warn("Could not delete incomplete wallet file " + walletFile);
+                }
+            }
+
             throw e;
+        }
+
+        if(updateExecutor != null && !updateExecutor.isShutdown()) {
+            //The save writes the keystores of this wallet only, and may have changed the password of the file where an earlier update failed to
+            updateExecutor.execute(() -> {
+                try {
+                    if(isStorageKey(storage.getEncryptionPubKey(), encryptionPubKey) && Objects.equals(getDatasourcePassword(), newPassword)) {
+                        updateKeystoreEncryption(storage, newPassword);
+                    }
+                } catch(Exception e) {
+                    log.error("Error updating keystore encryption", e);
+                }
+            });
         }
     }
 
@@ -277,7 +308,7 @@ public class DbPersistence implements Persistence {
             //An update can wait behind others while the wallet is saved with a password added or removed. The key it was queued with is then
             //no longer the key of the storage, and it leaves the encryption of the file as it finds it
             ECKey storagePubKey = storage.getEncryptionPubKey();
-            boolean queuedWithStorageKey = Objects.equals(encryptionPubKey, Storage.NO_PASSWORD_KEY.equals(storagePubKey) ? null : storagePubKey);
+            boolean queuedWithStorageKey = isStorageKey(storagePubKey, encryptionPubKey);
             String newPassword = getFilePassword(encryptionPubKey);
             boolean passwordUpdated = false;
 
@@ -288,13 +319,15 @@ public class DbPersistence implements Persistence {
                     update(storage, wallet, currentPassword);
                 } else if(dataSource != null && currentPassword != null && newPassword == null) {
                     //Removing encryption: write data first
+                    updateKeystoreEncryption(storage, currentPassword);
                     update(storage, wallet, currentPassword);
                     passwordUpdated = true;
-                    updatePassword(storage, encryptionPubKey);
+                    updatePassword(storage, newPassword);
                 } else {
                     //Adding encryption or no change: change file first
                     passwordUpdated = true;
-                    updatePassword(storage, encryptionPubKey);
+                    updatePassword(storage, newPassword);
+                    updateKeystoreEncryption(storage, newPassword);
                     update(storage, wallet, newPassword);
                 }
 
@@ -313,6 +346,10 @@ public class DbPersistence implements Persistence {
                 }
             }
         });
+    }
+
+    private boolean isStorageKey(ECKey storagePubKey, ECKey encryptionPubKey) {
+        return Objects.equals(encryptionPubKey, Storage.NO_PASSWORD_KEY.equals(storagePubKey) ? null : storagePubKey);
     }
 
     private synchronized void createUpdateExecutor(Wallet masterWallet) {
@@ -335,6 +372,32 @@ public class DbPersistence implements Persistence {
         }
 
         return walletFile;
+    }
+
+    //Writes the changed keystore encryption of every wallet in the file, as a wallet left with its previous encryption cannot be opened with the password of the file
+    private void updateKeystoreEncryption(Storage storage, String password) throws StorageException {
+        //A wallet replaced by a full save was written by it, with keystores that may since have been encrypted with another password
+        List<Wallet> wallets = encryptionKeystoresMap.keySet().stream().filter(this::persistsFor).toList();
+        if(wallets.isEmpty()) {
+            return;
+        }
+
+        getJdbi(storage, password).useHandle(handle -> {
+            List<String> schemas = handle.createQuery("show schemas").mapTo(String.class).list();
+            WalletDao walletDao = handle.attach(WalletDao.class);
+            KeystoreDao keystoreDao = handle.attach(KeystoreDao.class);
+            try {
+                for(Wallet wallet : wallets) {
+                    if(schemas.contains(getSchema(wallet))) {
+                        walletDao.setSchema(getSchema(wallet));
+                        encryptionKeystoresMap.get(wallet).forEach(keystoreDao::updateKeystoreEncryption);
+                    }
+                    encryptionKeystoresMap.remove(wallet);
+                }
+            } finally {
+                walletDao.setSchema(DEFAULT_SCHEMA);
+            }
+        });
     }
 
     private void update(Storage storage, Wallet wallet, String password) throws StorageException {
@@ -532,13 +595,6 @@ public class DbPersistence implements Persistence {
                     KeystoreDao keystoreDao = handle.attach(KeystoreDao.class);
                     for(Keystore keystore : dirtyPersistables.labelKeystores) {
                         keystoreDao.updateLabel(keystoreDao.truncate(keystore.getLabel()), keystore.getId());
-                    }
-                }
-
-                if(!dirtyPersistables.encryptionKeystores.isEmpty()) {
-                    KeystoreDao keystoreDao = handle.attach(KeystoreDao.class);
-                    for(Keystore keystore : dirtyPersistables.encryptionKeystores) {
-                        keystoreDao.updateKeystoreEncryption(keystore);
                     }
                 }
 
@@ -825,8 +881,7 @@ public class DbPersistence implements Persistence {
         }
     }
 
-    private void updatePassword(Storage storage, ECKey encryptionPubKey) throws StorageException {
-        String newPassword = getFilePassword(encryptionPubKey);
+    private void updatePassword(Storage storage, String newPassword) throws StorageException {
         String currentPassword = getDatasourcePassword();
 
         //The password only needs to be changed if the datasource is not null - if we have not loaded the wallet from a datasource, it is a new wallet and the database is still to be created
@@ -1279,7 +1334,9 @@ public class DbPersistence implements Persistence {
     @Subscribe
     public void keystoreEncryptionChanged(KeystoreEncryptionChangedEvent event) {
         if(persistsFor(event.getWallet())) {
-            updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).encryptionKeystores.addAll(event.getChangedKeystores()));
+            //These may be written later, when the open wallet can be decrypted to add accounts to it
+            List<Keystore> changedKeystores = event.getChangedKeystores().stream().map(Keystore::copy).toList();
+            updateExecutor.execute(() -> encryptionKeystoresMap.computeIfAbsent(event.getWallet(), key -> new ArrayList<>()).addAll(changedKeystores));
         }
     }
 
@@ -1342,7 +1399,6 @@ public class DbPersistence implements Persistence {
         public final Map<Sha256Hash, UtxoMixData> changedUtxoMixes = new HashMap<>();
         public final Map<Sha256Hash, UtxoMixData> removedUtxoMixes = new HashMap<>();
         public final List<Keystore> labelKeystores = new ArrayList<>();
-        public final List<Keystore> encryptionKeystores = new ArrayList<>();
         public final List<Keystore> registrationKeystores = new ArrayList<>();
         public boolean silentPaymentAddresses;
         public final Map<HashIndex, String> externalOutputLabels = new HashMap<>();
@@ -1368,7 +1424,6 @@ public class DbPersistence implements Persistence {
                     "\nUTXO mixes changed:" + changedUtxoMixes +
                     "\nUTXO mixes removed:" + removedUtxoMixes +
                     "\nKeystore labels:" + labelKeystores.stream().map(Keystore::getLabel).collect(Collectors.toList()) +
-                    "\nKeystore encryptions:" + encryptionKeystores.stream().map(Keystore::getLabel).collect(Collectors.toList()) +
                     "\nKeystore registrations:" + registrationKeystores.stream().map(Keystore::getDeviceRegistration).collect(Collectors.toList()) +
                     "\nSilent payment addresses:" + silentPaymentAddresses +
                     "\nExternal output labels:" + externalOutputLabels.keySet() +

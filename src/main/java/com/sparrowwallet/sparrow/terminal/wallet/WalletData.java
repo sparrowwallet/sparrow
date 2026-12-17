@@ -60,7 +60,6 @@ public class WalletData {
         if(settingsDialog == null) {
             SettingsWalletForm settingsWalletForm = new SettingsWalletForm(walletForm.getStorage(), walletForm.getWallet(), walletForm);
             settingsDialog = new SettingsDialog(settingsWalletForm);
-            EventManager.get().register(settingsDialog);
         }
 
         return settingsDialog;

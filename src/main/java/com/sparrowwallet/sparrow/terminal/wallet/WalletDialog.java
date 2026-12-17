@@ -146,7 +146,6 @@ public class WalletDialog extends DialogWindow {
                 if(!storage.isPersisted(childWallet)) {
                     try {
                         storage.saveWallet(childWallet);
-                        EventManager.get().post(new NewChildWalletSavedEvent(storage, masterWallet, childWallet));
                     } catch(Exception e) {
                         log.error("Error saving wallet", e);
                         showErrorDialog("Error saving wallet " + childWallet.getName(), e.getMessage());

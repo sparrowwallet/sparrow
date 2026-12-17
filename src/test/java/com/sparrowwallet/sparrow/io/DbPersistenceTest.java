@@ -10,6 +10,8 @@ import com.sparrowwallet.drongo.address.P2TRAddress;
 import com.sparrowwallet.drongo.bip47.PaymentCode;
 import com.sparrowwallet.drongo.crypto.Argon2KeyDeriver;
 import com.sparrowwallet.drongo.crypto.ECKey;
+import com.sparrowwallet.drongo.crypto.EncryptionType;
+import com.sparrowwallet.drongo.crypto.Key;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.HashIndex;
@@ -30,6 +32,7 @@ import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletModel;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.KeystoreEncryptionChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
@@ -70,6 +73,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -602,7 +607,7 @@ public class DbPersistenceTest {
     }
 
     /**
-     * A full save that fails to change the password throws to its caller, which reports it, so the updates that go on to retry the change do not.
+     * A full save that fails to change the password throws to its caller, which reports it and puts back the key, so the updates that follow do not.
      */
     @Test
     public void fullSaveFailingToChangeThePasswordIsNotReportedAgain() throws Throwable {
@@ -614,6 +619,7 @@ public class DbPersistenceTest {
         List<WalletPasswordChangeFailedEvent> events = failPasswordChange(() -> {
             storage.setEncryptionPubKey(ECKey.fromPublicOnly(storage.getKeyDeriver().deriveECKey("pass")), true);
             Assertions.assertThrows(StorageException.class, () -> storage.saveWallet(wallet));
+            storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
             storage.updateWallet(wallet);
             storage.closeAndWait();
         });
@@ -631,12 +637,14 @@ public class DbPersistenceTest {
         AtomicInteger backupDeletions = new AtomicInteger();
         Storage storage = createBackupCountingStorage("Savings", backupDeletions);
         Wallet wallet = createWallet("Savings");
-        storage.setEncryptionPubKey(ECKey.fromPublicOnly(storage.getKeyDeriver().deriveECKey("pass")));
+        ECKey existingKey = ECKey.fromPublicOnly(storage.getKeyDeriver().deriveECKey("pass"));
+        storage.setEncryptionPubKey(existingKey);
         storage.saveWallet(wallet);
 
         List<WalletPasswordChangeFailedEvent> events = failPasswordChange(() -> {
             storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY, true);
             Assertions.assertThrows(StorageException.class, () -> storage.saveWallet(wallet));
+            storage.setEncryptionPubKey(existingKey);
             storage.updateWallet(wallet);
             storage.closeAndWait();
         });
@@ -704,6 +712,336 @@ public class DbPersistenceTest {
         Assertions.assertEquals(1, events.size());
         Assertions.assertFalse(events.getFirst().isPasswordRemoved());
         Assertions.assertTrue(isWalletValid(storage.getWalletFile(), "other"));
+    }
+
+    /**
+     * The settings put back the key of the file on a failed full save, so the same password failing again is another failure, and is reported.
+     */
+    @Test
+    public void passwordFailingAgainAfterAFailedSaveIsReported() throws Throwable {
+        Storage storage = createBackupCountingStorage("Savings", new AtomicInteger());
+        Wallet wallet = createWallet("Savings");
+        storage.saveWallet(wallet);
+        ECKey existingKey = storage.getEncryptionPubKey();
+        ECKey failingKey = ECKey.fromPublicOnly(storage.getKeyDeriver().deriveECKey("pass"));
+
+        List<WalletPasswordChangeFailedEvent> events = failPasswordChange(() -> {
+            storage.setEncryptionPubKey(failingKey);
+            Assertions.assertThrows(StorageException.class, () -> storage.saveWallet(wallet));
+            storage.setEncryptionPubKey(existingKey);
+
+            storage.setEncryptionPubKey(failingKey);
+            storage.updateWallet(wallet);
+            storage.closeAndWait();
+        });
+
+        Assertions.assertEquals(1, events.size());
+        Assertions.assertTrue(isWalletValid(storage.getWalletFile(), null));
+    }
+
+    /**
+     * A new wallet that fails to be written leaves no file, so that saving it again, with the same password or another, writes a file that opens.
+     */
+    @Test
+    public void newWalletIsSavedAgainAfterFailingToBeWritten() throws Exception {
+        String[] passwords = {"pass", "other", null};
+        for(String failedPassword : passwords) {
+            for(String password : passwords) {
+                String name = "New " + failedPassword + " " + password;
+                Storage storage = new Storage(PersistenceType.DB, tempDir.resolve(name).toFile());
+                Wallet wallet = createWallet(name);
+                Wallet failingWallet = new Wallet(name) {
+                    @Override
+                    public Integer getStoredBlockHeight() {
+                        throw new IllegalStateException("Test failure");
+                    }
+                };
+                failingWallet.setPolicyType(wallet.getPolicyType());
+                failingWallet.setScriptType(wallet.getScriptType());
+                failingWallet.setDefaultPolicy(wallet.getDefaultPolicy());
+
+                storage.setEncryptionPubKey(getEncryptionPubKey(storage, failedPassword));
+                IllegalStateException e = Assertions.assertThrows(IllegalStateException.class, () -> storage.saveWallet(failingWallet));
+                Assertions.assertEquals("Test failure", e.getMessage());
+                try(Stream<Path> files = Files.list(tempDir)) {
+                    Assertions.assertTrue(files.noneMatch(file -> file.getFileName().toString().startsWith(name)));
+                }
+
+                storage.setEncryptionPubKey(getEncryptionPubKey(storage, password));
+                storage.saveWallet(wallet);
+                storage.closeAndWait();
+                Assertions.assertTrue(isWalletValid(storage.getWalletFile(), password), name);
+            }
+        }
+    }
+
+    private static ECKey getEncryptionPubKey(Storage storage, String password) throws Exception {
+        return password == null ? Storage.NO_PASSWORD_KEY : ECKey.fromPublicOnly(storage.getEncryptionKey(password));
+    }
+
+    private static Key getEncryptionKey(Storage storage, String password) throws Exception {
+        return password == null ? null : new Key(storage.getEncryptionKey(password).getPrivKeyBytes(), storage.getKeyDeriver().getSalt(), EncryptionType.Deriver.ARGON2);
+    }
+
+    private Storage createWalletWithAccounts(Persistence persistence, Wallet masterWallet, String password) throws Exception {
+        masterWallet.setPolicyType(PolicyType.SINGLE_HD);
+        masterWallet.setScriptType(ScriptType.P2WPKH);
+        DeterministicSeed seed = new DeterministicSeed(Utils.hexToBytes(String.format("%032x", 3)), "", 0);
+        masterWallet.getKeystores().add(Keystore.fromSeed(seed, PolicyType.SINGLE_HD, ScriptType.P2WPKH.getDefaultDerivation()));
+        masterWallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, masterWallet.getKeystores(), null));
+        masterWallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        masterWallet.addChildWallet(StandardAccount.ACCOUNT_2);
+
+        Storage storage = new Storage(persistence, tempDir.resolve(masterWallet.getName() + "." + PersistenceType.DB.getExtension()).toFile());
+        storage.setEncryptionPubKey(getEncryptionPubKey(storage, password));
+        Key key = getEncryptionKey(storage, password);
+        for(Wallet wallet : masterWallet.getAllWallets()) {
+            if(key != null) {
+                wallet.encrypt(key);
+            }
+            storage.saveWallet(wallet);
+        }
+
+        return storage;
+    }
+
+    /**
+     * Changes the encryption of the wallets as the settings do for a password change without a full save, leaving the updates to be queued.
+     */
+    private static void changeEncryption(Storage storage, List<Wallet> wallets, String existingPassword, String newPassword) throws Exception {
+        Key existingKey = getEncryptionKey(storage, existingPassword);
+        Key newKey = getEncryptionKey(storage, newPassword);
+        for(Wallet wallet : wallets) {
+            if(existingKey != null) {
+                wallet.decrypt(existingKey);
+            }
+            if(newKey != null) {
+                wallet.encrypt(newKey);
+            }
+            EventManager.get().post(new KeystoreEncryptionChangedEvent(wallet, wallet, storage.getWalletId(wallet), wallet.getKeystores()));
+        }
+    }
+
+    /**
+     * Opens the wallet file again and checks that the seed of every account is encrypted with the password of the file and no other.
+     */
+    private static void assertSeedsOpen(File walletFile, String password, int wallets, String message) throws Exception {
+        Storage storage = new Storage(PersistenceType.DB, walletFile);
+        try {
+            Wallet masterWallet = (password == null ? storage.loadUnencryptedWallet() : storage.loadEncryptedWallet(password)).getWallet();
+            Key key = getEncryptionKey(storage, password);
+            Assertions.assertEquals(wallets, masterWallet.getAllWallets().size());
+            List<String> words = new DeterministicSeed(Utils.hexToBytes(String.format("%032x", 3)), "", 0).getMnemonicCode();
+            for(Wallet wallet : masterWallet.getAllWallets()) {
+                DeterministicSeed seed = wallet.getKeystores().getFirst().getSeed();
+                Assertions.assertEquals(password != null, seed.isEncrypted(), message + ", " + wallet.getFullName());
+                DeterministicSeed decrypted = Assertions.assertDoesNotThrow(() -> key == null ? seed : seed.decrypt(key), message + ", " + wallet.getFullName());
+                Assertions.assertEquals(words, decrypted.getMnemonicCode(), message + ", " + wallet.getFullName());
+            }
+        } finally {
+            storage.closeAndWait();
+        }
+    }
+
+    /**
+     * Runs the password change with the wallet folder unable to take new entries until the first failure is reported, which is done on the update thread.
+     */
+    private void failPasswordChangeOnce(Executable passwordChange) throws Throwable {
+        CountDownLatch failed = new CountDownLatch(1);
+        Object subscriber = new Object() {
+            @Subscribe
+            public void walletPasswordChangeFailed(WalletPasswordChangeFailedEvent event) throws IOException {
+                Files.setPosixFilePermissions(tempDir, PosixFilePermissions.fromString("rwx------"));
+                failed.countDown();
+            }
+        };
+
+        EventManager.get().register(subscriber);
+        try {
+            failPasswordChange(() -> {
+                passwordChange.execute();
+                Assertions.assertTrue(failed.await(20, TimeUnit.SECONDS), "the password change did not fail");
+            });
+        } finally {
+            EventManager.get().unregister(subscriber);
+        }
+    }
+
+    private static final String[][] PASSWORD_CHANGES = {{"pass", "other"}, {null, "pass"}, {"pass", null}};
+
+    /**
+     * Each account is updated on its own, so where the first update fails to change the password and the next does not, the next must write the seeds
+     * of both with it.
+     */
+    @Test
+    public void passwordChangeFailingOnceReachesEveryAccount() throws Throwable {
+        for(String[] change : PASSWORD_CHANGES) {
+            String name = change[0] + " to " + change[1];
+            Wallet masterWallet = new Wallet(name);
+            Storage storage = createWalletWithAccounts(PersistenceType.DB.getInstance(), masterWallet, change[0]);
+
+            failPasswordChangeOnce(() -> {
+                storage.setEncryptionPubKey(getEncryptionPubKey(storage, change[1]));
+                for(Wallet wallet : masterWallet.getAllWallets()) {
+                    changeEncryption(storage, List.of(wallet), change[0], change[1]);
+                    storage.updateWallet(wallet);
+                }
+            });
+
+            storage.closeAndWait();
+            assertSeedsOpen(storage.getWalletFile(), change[1], 3, name);
+        }
+    }
+
+    /**
+     * After a password change fails to be written, the next write of any one account changes the password of the file, and so must write the seeds of them all.
+     */
+    @Test
+    public void writeFollowingAFailedPasswordChangeReachesEveryAccount() throws Throwable {
+        for(String[] change : PASSWORD_CHANGES) {
+            for(boolean fullSave : new boolean[] {false, true}) {
+                for(int i = 0; i < 3; i++) {
+                    String name = change[0] + " to " + change[1] + (fullSave ? " saving " : " updating ") + i;
+                    Wallet masterWallet = new Wallet(name);
+                    Storage storage = createWalletWithAccounts(PersistenceType.DB.getInstance(), masterWallet, change[0]);
+
+                    failPasswordChangeOnce(() -> {
+                        storage.setEncryptionPubKey(getEncryptionPubKey(storage, change[1]));
+                        changeEncryption(storage, masterWallet.getAllWallets(), change[0], change[1]);
+                        storage.updateWallet(masterWallet);
+                    });
+
+                    Wallet wallet = masterWallet.getAllWallets().get(i);
+                    if(fullSave) {
+                        storage.saveWallet(wallet);
+                    } else {
+                        storage.updateWallet(wallet);
+                    }
+
+                    storage.closeAndWait();
+                    assertSeedsOpen(storage.getWalletFile(), change[1], 3, name);
+                }
+            }
+        }
+    }
+
+    /**
+     * The open master wallet is decrypted while accounts are added to it and saved. Where this follows a password change that failed to be written, its seed
+     * must still be written as it was encrypted by that change.
+     */
+    @Test
+    public void accountAddedAfterAFailedPasswordChangeLeavesSeedsEncrypted() throws Throwable {
+        for(String[] change : PASSWORD_CHANGES) {
+            String name = change[0] + " to " + change[1];
+            Wallet masterWallet = new Wallet(name);
+            Storage storage = createWalletWithAccounts(PersistenceType.DB.getInstance(), masterWallet, change[0]);
+
+            failPasswordChangeOnce(() -> {
+                storage.setEncryptionPubKey(getEncryptionPubKey(storage, change[1]));
+                changeEncryption(storage, masterWallet.getAllWallets(), change[0], change[1]);
+                storage.updateWallet(masterWallet);
+            });
+
+            Key key = getEncryptionKey(storage, change[1]);
+            if(key != null) {
+                masterWallet.decrypt(key);
+            }
+            Wallet account = masterWallet.addChildWallet(StandardAccount.ACCOUNT_3);
+            if(key != null) {
+                account.encrypt(key);
+            }
+            storage.saveWallet(account);
+
+            storage.closeAndWait();     //runs what the save queued, before the master wallet is encrypted again
+            assertSeedsOpen(storage.getWalletFile(), change[1], 4, name);
+        }
+    }
+
+    /**
+     * Where the password is changed back after a change that failed to be written, the seeds are left as they were encrypted last.
+     */
+    @Test
+    public void passwordChangedBackAfterAFailedChangeReachesEveryAccount() throws Throwable {
+        for(String[] change : PASSWORD_CHANGES) {
+            String name = change[0] + " to " + change[1] + " and back";
+            Wallet masterWallet = new Wallet(name);
+            Storage storage = createWalletWithAccounts(PersistenceType.DB.getInstance(), masterWallet, change[0]);
+
+            failPasswordChangeOnce(() -> {
+                storage.setEncryptionPubKey(getEncryptionPubKey(storage, change[1]));
+                changeEncryption(storage, masterWallet.getAllWallets(), change[0], change[1]);
+                storage.updateWallet(masterWallet);
+            });
+
+            storage.setEncryptionPubKey(getEncryptionPubKey(storage, change[0]));
+            for(Wallet wallet : masterWallet.getAllWallets()) {
+                changeEncryption(storage, List.of(wallet), change[1], change[0]);
+                storage.updateWallet(wallet);
+            }
+
+            storage.closeAndWait();
+            assertSeedsOpen(storage.getWalletFile(), change[0], 3, name);
+        }
+    }
+
+    /**
+     * An account replaced by a full save with another password is written by that save, and what was still to be written of the one it replaced is not.
+     */
+    @Test
+    public void accountReplacedAfterAFailedPasswordChangeKeepsItsOwnEncryption() throws Throwable {
+        Wallet masterWallet = new Wallet("Savings");
+        Storage storage = createWalletWithAccounts(PersistenceType.DB.getInstance(), masterWallet, "pass");
+
+        failPasswordChangeOnce(() -> {
+            storage.setEncryptionPubKey(getEncryptionPubKey(storage, "other"));
+            changeEncryption(storage, masterWallet.getAllWallets(), "pass", "other");
+            storage.updateWallet(masterWallet);
+        });
+
+        Wallet account = masterWallet.getChildWallets().getFirst().copy();
+        account.setMasterWallet(masterWallet);
+        account.decrypt(getEncryptionKey(storage, "other"));
+        account.encrypt(getEncryptionKey(storage, "third"));
+        masterWallet.getChildWallets().set(0, account);
+        storage.setEncryptionPubKey(getEncryptionPubKey(storage, "third"));
+        storage.saveWallet(account);
+        for(Wallet wallet : List.of(masterWallet, masterWallet.getChildWallets().getLast())) {
+            changeEncryption(storage, List.of(wallet), "other", "third");
+            storage.updateWallet(wallet);
+        }
+
+        storage.closeAndWait();
+        assertSeedsOpen(storage.getWalletFile(), "third", 3, "replaced account");
+    }
+
+    /**
+     * An update queued with a key that is no longer that of the storage leaves the password of the file as it is, so the seeds encrypted for another are not
+     * written to it.
+     */
+    @Test
+    public void updateQueuedWithAnotherKeyDoesNotWriteSeeds() throws Throwable {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Wallet masterWallet = new Wallet("Savings");
+        Storage storage = createWalletWithAccounts(persistence, masterWallet, "pass");
+
+        failPasswordChangeOnce(() -> {
+            storage.setEncryptionPubKey(getEncryptionPubKey(storage, "other"));
+            changeEncryption(storage, masterWallet.getAllWallets(), "pass", "other");
+            storage.updateWallet(masterWallet);
+        });
+
+        storage.setEncryptionPubKey(getEncryptionPubKey(storage, "third"));
+        EventManager.get().post(new WalletBlockHeightChangedEvent(masterWallet, 850000));
+        persistence.updateWallet(storage, masterWallet, getEncryptionPubKey(storage, "other"));
+        storage.closeAndWait();
+
+        assertSeedsOpen(storage.getWalletFile(), "pass", 3, "queued with another key");
+        Storage savedStorage = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertEquals(850000, savedStorage.loadEncryptedWallet("pass").getWallet().getStoredBlockHeight());
+        } finally {
+            savedStorage.closeAndWait();
+        }
     }
 
     /**

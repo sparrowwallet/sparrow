@@ -507,6 +507,9 @@ public class KeystoreController extends WalletFormController implements Initiali
     }
 
     public void showPrivate(ActionEvent event) {
+        //The password may have been changed in the settings of another account
+        ((SettingsWalletForm)getWalletForm()).updateKeystoreEncryption();
+
         int keystoreIndex = getWalletForm().getWallet().getKeystores().indexOf(keystore);
         Wallet copy = getWalletForm().getWallet().copy();
 
