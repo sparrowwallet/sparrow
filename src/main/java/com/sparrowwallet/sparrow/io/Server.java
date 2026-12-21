@@ -79,8 +79,8 @@ public class Server {
     }
 
     public static Server fromString(String server) {
-        String[] parts = server.split("\\|");
-        if(parts.length >= 2) {
+        String[] parts = server.split("\\|", 2);
+        if(parts.length == 2 && !parts[1].isEmpty()) {
             return new Server(parts[0], parts[1]);
         }
 

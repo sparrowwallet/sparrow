@@ -179,6 +179,44 @@ public class ConfigTest {
         Assertions.assertEquals("tcp://first.local:50001|Home server", config.getElectrumServer().toString());
     }
 
+    @Test
+    public void aliasContainingTheSeparatorIsLoadedAsEntered() throws IOException {
+        for(String alias : List.of("home|backup", "home|", "|backup", "|", "home||backup")) {
+            Files.deleteIfExists(new File(Storage.getConfigDir(), Config.CONFIG_FILENAME).toPath());
+            Config config = Config.load();
+            config.setProxyServer("127.0.0.1:9050");
+            config.addRecentCoreServer(new Server("http://first.local:8332"));
+            config.addRecentElectrumServer(new Server("tcp://first.local:50001"));
+            config.setCoreServer(new Server("http://first.local:8332"));
+            config.setElectrumServer(new Server("tcp://first.local:50001"));
+            Assertions.assertTrue(config.setCoreServerAlias(new Server("http://first.local:8332", alias)));
+            Assertions.assertTrue(config.setElectrumServerAlias(new Server("tcp://first.local:50001", alias)));
+
+            Config loaded = Config.load();
+            Assertions.assertEquals("127.0.0.1:9050", loaded.getProxyServer(), "The other settings must be loaded with an alias of " + alias);
+            Assertions.assertEquals(alias, loaded.getCoreServer().getAlias());
+            Assertions.assertEquals(alias, loaded.getElectrumServer().getAlias());
+            Assertions.assertEquals("http://first.local:8332", loaded.getCoreServer().getUrl());
+            Assertions.assertEquals("tcp://first.local:50001", loaded.getElectrumServer().getUrl());
+            Assertions.assertEquals(List.of("http://first.local:8332|" + alias), getServers(loaded.getRecentCoreServers()));
+            Assertions.assertEquals(List.of("tcp://first.local:50001|" + alias), getServers(loaded.getRecentElectrumServers()));
+        }
+    }
+
+    @Test
+    public void emptyAliasIsLoadedAsNone() throws IOException {
+        Files.writeString(new File(Storage.getConfigDir(), Config.CONFIG_FILENAME).toPath(), """
+                {
+                  "coreServer": "http://first.local:8332|",
+                  "electrumServer": "tcp://first.local:50001"
+                }
+                """);
+
+        Config config = Config.load();
+        Assertions.assertEquals("http://first.local:8332", config.getCoreServer().toString());
+        Assertions.assertEquals("tcp://first.local:50001", config.getElectrumServer().toString());
+    }
+
     private static List<String> getServers(List<Server> servers) {
         return servers.stream().map(Server::toString).toList();
     }
