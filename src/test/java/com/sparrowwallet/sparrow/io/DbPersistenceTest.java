@@ -27,23 +27,30 @@ import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
+import com.sparrowwallet.drongo.wallet.SortDirection;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
+import com.sparrowwallet.drongo.wallet.TableType;
 import com.sparrowwallet.drongo.wallet.Wallet;
+import com.sparrowwallet.drongo.wallet.WalletConfig;
 import com.sparrowwallet.drongo.wallet.WalletModel;
 import com.sparrowwallet.drongo.wallet.WalletNode;
+import com.sparrowwallet.drongo.wallet.WalletTable;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.KeystoreEncryptionChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletAccountsSkippedEvent;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletConfigChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletFiatRatesChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryClearedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
+import com.sparrowwallet.sparrow.event.WalletTableChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletTransactionsRemovedEvent;
 import com.sparrowwallet.sparrow.io.db.DbPersistence;
 import com.sparrowwallet.sparrow.wallet.NodeEntry;
+import com.sparrowwallet.sparrow.wallet.TransactionEntry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -82,6 +89,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 public class DbPersistenceTest {
@@ -2538,6 +2546,468 @@ public class DbPersistenceTest {
         transaction.addOutput(10_000L, address);
 
         return transaction;
+    }
+
+    private Storage createStorage(Persistence persistence, String walletName) {
+        Storage storage = new Storage(persistence, tempDir.resolve(walletName + "." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+
+        return storage;
+    }
+
+    //As the Sparrow wallet file export does, while the wallet remains open
+    private File saveCopy(Wallet wallet) throws Exception {
+        Storage copyStorage = createStorage(PersistenceType.DB.getInstance(), "Copy");
+        Wallet copy = wallet.copy();
+        copyStorage.saveWallet(copy);
+        for(Wallet childWallet : copy.getChildWallets()) {
+            copyStorage.saveWallet(childWallet);
+        }
+        copyStorage.closeAndWait();
+
+        return copyStorage.getWalletFile();
+    }
+
+    private Wallet createReceivingWallet(String walletName) {
+        Wallet wallet = createWallet(walletName);
+        wallet.setStoredBlockHeight(900_000);
+
+        return wallet;
+    }
+
+    private static WalletNode getReceiveNode(Wallet wallet, int index) {
+        return wallet.getNode(KeyPurpose.RECEIVE).getChildren().stream().filter(child -> child.getIndex() == index).findFirst().orElseThrow();
+    }
+
+    private static Sha256Hash getPaymentTxid(Wallet wallet, int index) {
+        return createPayment(index, getReceiveNode(wallet, index).getAddress()).getTxId();
+    }
+
+    //A wallet holds the transactions a refresh has retrieved before the outputs that refer to them, and stores both once the refresh has completed
+    private static void retrievePayment(Wallet wallet, int index, int height) {
+        Transaction payment = createPayment(index, getReceiveNode(wallet, index).getAddress());
+        wallet.updateTransactions(Map.of(payment.getTxId(), new BlockTransaction(payment.getTxId(), height, null, 200L, payment)));
+    }
+
+    private static void storePayments(Persistence persistence, Storage storage, Wallet wallet, int height, int... indexes) throws Exception {
+        List<WalletNode> nodes = new ArrayList<>();
+        for(int index : indexes) {
+            WalletNode node = getReceiveNode(wallet, index);
+            node.updateTransactionOutputs(wallet, new TreeSet<>(List.of(new BlockTransactionHashIndex(getPaymentTxid(wallet, index), height, null, 200L, 0, 10_000L))));
+            nodes.add(node);
+        }
+        ((DbPersistence)persistence).walletHistoryChanged(new WalletHistoryChangedEvent(wallet, storage, nodes, List.of()));
+        persistence.updateWallet(storage, wallet);
+    }
+
+    //The payments are stored one at a time, so the ids of their rows follow that order. All are retrieved first, as the updates read the transactions on another thread
+    private static void receivePayments(Persistence persistence, Storage storage, Wallet wallet, int from, int to) throws Exception {
+        for(int index = from; index < to; index++) {
+            retrievePayment(wallet, index, 800_000);
+        }
+        for(int index = from; index < to; index++) {
+            storePayments(persistence, storage, wallet, 800_000, index);
+        }
+    }
+
+    private static void setTransactionLabel(Persistence persistence, Storage storage, Wallet wallet, BlockTransaction blockTransaction, String label) throws Exception {
+        blockTransaction.setLabel(label);
+        ((DbPersistence)persistence).walletEntryLabelsChanged(new WalletEntryLabelsChangedEvent(wallet, new TransactionEntry(wallet, blockTransaction, Map.of(), Map.of())));
+        persistence.updateWallet(storage, wallet);
+    }
+
+    private static Map<Sha256Hash, String> getTransactionLabels(Wallet wallet) {
+        Map<Sha256Hash, String> labels = new HashMap<>();
+        wallet.getTransactions().forEach((txid, blockTransaction) -> labels.put(txid, blockTransaction.getLabel()));
+
+        return labels;
+    }
+
+    //Every output must have the transaction it refers to, as a coin cannot be spent without it
+    private static void assertStoredTransactions(File walletFile, Map<Sha256Hash, String> expectedLabels) throws Exception {
+        Assertions.assertEquals(expectedLabels.size(), countRows(walletFile, "wallet_master.blockTransaction"));
+        Storage verified = new Storage(PersistenceType.DB, walletFile);
+        try {
+            Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(expectedLabels, getTransactionLabels(loaded));
+            Assertions.assertEquals(expectedLabels.keySet(), loaded.getWalletTxos().entrySet().stream()
+                    .filter(entry -> entry.getValue().getWallet() == loaded).map(entry -> entry.getKey().getHash()).collect(Collectors.toSet()));
+            loaded.getTransactions().forEach((txid, blockTransaction) -> Assertions.assertEquals(txid, blockTransaction.getTransaction().getTxId()));
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    private static Map<Sha256Hash, Long> getTransactionIds(File walletFile) throws Exception {
+        Map<Sha256Hash, Long> ids = new HashMap<>();
+        try(Connection connection = openDatabase(walletFile); Statement statement = connection.createStatement();
+            ResultSet rs = statement.executeQuery("select txid, id from wallet_master.blockTransaction")) {
+            while(rs.next()) {
+                ids.put(Sha256Hash.wrap(rs.getBytes(1)), rs.getLong(2));
+            }
+        }
+
+        return ids;
+    }
+
+    @Test
+    public void storedTransactionsAreUpdatedInPlace() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Updated");
+        Wallet wallet = createReceivingWallet("Updated");
+        storage.saveWallet(wallet);
+        receivePayments(persistence, storage, wallet, 0, 3);
+        storage.closeAndWait();
+        Map<Sha256Hash, Long> ids = getTransactionIds(storage.getWalletFile());
+        Assertions.assertEquals(3, ids.size());
+
+        //Two of the transactions are retrieved again in another block, and a new one is stored and then stored again
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        Map<Sha256Hash, Integer> heights = new HashMap<>();
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            retrievePayment(loaded, 0, 800_001);
+            retrievePayment(loaded, 2, 800_001);
+            retrievePayment(loaded, 3, 800_001);
+            storePayments(reopenedPersistence, reopened, loaded, 800_001, 0, 2, 3);
+            storePayments(reopenedPersistence, reopened, loaded, 800_001, 2, 3);
+            loaded.getTransactions().forEach((txid, blockTransaction) -> heights.put(txid, blockTransaction.getHeight()));
+            Assertions.assertEquals(800_000, heights.get(getPaymentTxid(loaded, 1)));
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Map<Sha256Hash, Long> updatedIds = getTransactionIds(storage.getWalletFile());
+        Assertions.assertEquals(4, countRows(storage.getWalletFile(), "wallet_master.blockTransaction"));
+        Assertions.assertEquals(4, updatedIds.size());
+        ids.forEach((txid, id) -> Assertions.assertEquals(id, updatedIds.get(txid)));
+
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Map<Sha256Hash, Integer> storedHeights = new HashMap<>();
+            verified.loadUnencryptedWallet().getWallet().getTransactions().forEach((txid, blockTransaction) -> storedHeights.put(txid, blockTransaction.getHeight()));
+            Assertions.assertEquals(heights, storedHeights);
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    @Test
+    public void transactionLabelSetBeforeTheTransactionIsStoredIsKept() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Labels");
+        Wallet wallet = createReceivingWallet("Labels");
+        storage.saveWallet(wallet);
+        retrievePayment(wallet, 2, 800_000);
+        receivePayments(persistence, storage, wallet, 0, 2);
+
+        setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, 2)), "Early");
+        setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, 1)), "Stored");
+        storePayments(persistence, storage, wallet, 800_000, 2);
+        storage.closeAndWait();
+
+        Map<Sha256Hash, String> expected = new HashMap<>();
+        expected.put(getPaymentTxid(wallet, 0), null);
+        expected.put(getPaymentTxid(wallet, 1), "Stored");
+        expected.put(getPaymentTxid(wallet, 2), "Early");
+        assertStoredTransactions(storage.getWalletFile(), expected);
+    }
+
+    @Test
+    public void transactionLabelsAreStoredWithTheirTransactions() throws Exception {
+        assertTransactionLabelsStored(false);
+    }
+
+    /**
+     * A copy of a wallet shares its transactions, which are given the ids of their rows in any other file the copy is saved to
+     */
+    @Test
+    public void transactionLabelsAreStoredWithTheirTransactionsAfterACopyIsSaved() throws Exception {
+        assertTransactionLabelsStored(true);
+    }
+
+    private void assertTransactionLabelsStored(boolean saveCopy) throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Labels");
+        Wallet wallet = createReceivingWallet("Labels");
+        storage.saveWallet(wallet);
+        receivePayments(persistence, storage, wallet, 0, 12);
+        for(int index = 0; index < 12; index++) {
+            setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, index)), "Payment " + index);
+        }
+        storage.closeAndWait();
+
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        Map<Sha256Hash, String> expected;
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            if(saveCopy) {
+                saveCopy(loaded);
+            }
+            //The labels of the rest are to be left as they are
+            for(int index = 0; index < 12; index += 2) {
+                setTransactionLabel(reopenedPersistence, reopened, loaded, loaded.getTransactions().get(getPaymentTxid(loaded, index)), "Edited " + index);
+            }
+            expected = getTransactionLabels(loaded);
+            Assertions.assertEquals(12, new HashSet<>(expected.values()).size());
+        } finally {
+            reopened.closeAndWait();
+        }
+        assertStoredTransactions(storage.getWalletFile(), expected);
+    }
+
+    @Test
+    public void transactionsRetrievedByARefreshAreStored() throws Exception {
+        for(int stored : new int[] {0, 2, 12}) {
+            assertRetrievedTransactionsStored("Refreshed" + stored, stored, false);
+        }
+    }
+
+    @Test
+    public void transactionsRetrievedByARefreshAreStoredWhenACopyIsSavedDuringIt() throws Exception {
+        for(int stored : new int[] {0, 2, 12}) {
+            assertRetrievedTransactionsStored("Refreshed" + stored, stored, true);
+        }
+    }
+
+    private void assertRetrievedTransactionsStored(String walletName, int stored, boolean saveCopy) throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, walletName);
+        Wallet wallet = createReceivingWallet(walletName);
+        storage.saveWallet(wallet);
+        receivePayments(persistence, storage, wallet, 0, stored);
+        for(int index = 0; index < stored; index++) {
+            setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, index)), "Payment " + index);
+        }
+        storage.closeAndWait();
+
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        Map<Sha256Hash, String> expected;
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            for(int index = stored; index < stored + 5; index++) {
+                retrievePayment(loaded, index, 800_000);
+            }
+            if(saveCopy) {
+                saveCopy(loaded);
+            }
+            storePayments(reopenedPersistence, reopened, loaded, 800_000, IntStream.range(stored, stored + 5).toArray());
+            expected = getTransactionLabels(loaded);
+            Assertions.assertEquals(stored + 5, expected.size());
+        } finally {
+            reopened.closeAndWait();
+        }
+        assertStoredTransactions(storage.getWalletFile(), expected);
+    }
+
+    @Test
+    public void historyRetrievedAgainAfterItIsClearedIsStored() throws Exception {
+        assertClearedHistoryStoredAgain(false);
+    }
+
+    @Test
+    public void historyRetrievedAgainAfterItIsClearedIsStoredWhenACopyIsSavedDuringIt() throws Exception {
+        assertClearedHistoryStoredAgain(true);
+    }
+
+    private void assertClearedHistoryStoredAgain(boolean saveCopy) throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Cleared");
+        Wallet wallet = createReceivingWallet("Cleared");
+        storage.saveWallet(wallet);
+        receivePayments(persistence, storage, wallet, 0, 8);
+        for(int index = 0; index < 8; index++) {
+            setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, index)), "Payment " + index);
+        }
+        storage.closeAndWait();
+        Map<Sha256Hash, String> expected = getTransactionLabels(wallet);
+
+        Persistence reopenedPersistence = PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(expected, getTransactionLabels(loaded));
+            Wallet pastWallet = loaded.copy();
+            loaded.clearHistory();
+            ((DbPersistence)reopenedPersistence).walletHistoryCleared(new WalletHistoryClearedEvent(loaded, pastWallet, reopened.getWalletId(loaded)));
+            reopenedPersistence.updateWallet(reopened, loaded);
+            for(int index = 0; index < 8; index++) {
+                retrievePayment(loaded, index, 800_000);
+            }
+            if(saveCopy) {
+                saveCopy(loaded);
+            }
+            storePayments(reopenedPersistence, reopened, loaded, 800_000, IntStream.range(0, 8).toArray());
+        } finally {
+            reopened.closeAndWait();
+        }
+        assertStoredTransactions(storage.getWalletFile(), expected);
+    }
+
+    @Test
+    public void savedCopyOfAWalletIsComplete() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Original");
+        Wallet wallet = createSeedWallet("Original");
+        wallet.setStoredBlockHeight(900_000);
+        wallet.setWalletConfig(new WalletConfig(new byte[] {1, 2, 3}, true, true));
+        wallet.getWalletTables().put(TableType.UTXOS, new WalletTable(TableType.UTXOS, new Double[] {100.0, 200.0}, 1, SortDirection.ASCENDING));
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        account.setStoredBlockHeight(900_000);
+        storage.saveWallet(wallet);
+        storage.saveWallet(account);
+        for(Wallet receivingWallet : List.of(wallet, account)) {
+            receivePayments(persistence, storage, receivingWallet, 0, 6);
+            for(int index = 0; index < 6; index++) {
+                setTransactionLabel(persistence, storage, receivingWallet, receivingWallet.getTransactions().get(getPaymentTxid(receivingWallet, index)),
+                        receivingWallet.getName() + " " + index);
+            }
+        }
+
+        storage.closeAndWait();
+
+        Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
+        File copyFile;
+        try {
+            copyFile = saveCopy(reopened.loadUnencryptedWallet().getWallet());
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        for(File walletFile : List.of(storage.getWalletFile(), copyFile)) {
+            Storage verified = new Storage(PersistenceType.DB, walletFile);
+            try {
+                Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+                Wallet loadedAccount = loaded.getChildWallets().getFirst();
+                Assertions.assertEquals(getTransactionLabels(wallet), getTransactionLabels(loaded));
+                Assertions.assertEquals(getTransactionLabels(account), getTransactionLabels(loadedAccount));
+                Assertions.assertEquals(6, loaded.getWalletTxos().size());
+                Assertions.assertEquals(6, loadedAccount.getWalletTxos().size());
+                Assertions.assertArrayEquals(new Double[] {100.0, 200.0}, loaded.getWalletTable(TableType.UTXOS).getWidths());
+                Assertions.assertArrayEquals(new byte[] {1, 2, 3}, loaded.getWalletConfig().getIconData());
+                Assertions.assertTrue(loaded.getWalletConfig().isUsePayNym());
+            } finally {
+                verified.closeAndWait();
+            }
+        }
+    }
+
+    @Test
+    public void walletTableChangesAreStored() throws Exception {
+        assertWalletTableChangesStored(false);
+    }
+
+    @Test
+    public void walletTableChangesAreStoredAfterACopyIsSaved() throws Exception {
+        assertWalletTableChangesStored(true);
+    }
+
+    private void assertWalletTableChangesStored(boolean saveCopy) throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Tables");
+        Wallet wallet = createWallet("Tables");
+        wallet.getWalletTables().put(TableType.TRANSACTIONS, new WalletTable(TableType.TRANSACTIONS, new Double[] {100.0}, 0, SortDirection.DESCENDING));
+        wallet.getWalletTables().put(TableType.UTXOS, new WalletTable(TableType.UTXOS, new Double[] {200.0}, 0, SortDirection.DESCENDING));
+        storage.saveWallet(wallet);
+
+        //One table has a row to update, and the other is stored for the first time
+        WalletTable changedTable = new WalletTable(TableType.UTXOS, new Double[] {250.0}, 1, SortDirection.ASCENDING);
+        WalletTable addedTable = new WalletTable(TableType.RECEIVE_ADDRESSES, new Double[] {300.0}, 0, SortDirection.ASCENDING);
+        for(WalletTable walletTable : List.of(changedTable, addedTable)) {
+            wallet.getWalletTables().put(walletTable.getTableType(), walletTable);
+        }
+        if(saveCopy) {
+            saveCopy(wallet);
+        }
+        for(WalletTable walletTable : List.of(changedTable, addedTable)) {
+            ((DbPersistence)persistence).walletTableChanged(new WalletTableChangedEvent(wallet, walletTable));
+            persistence.updateWallet(storage, wallet);
+        }
+        storage.closeAndWait();
+
+        Assertions.assertEquals(3, countRows(storage.getWalletFile(), "wallet_master.walletTable"));
+        Storage verified = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loaded = verified.loadUnencryptedWallet().getWallet();
+            Assertions.assertArrayEquals(new Double[] {100.0}, loaded.getWalletTable(TableType.TRANSACTIONS).getWidths());
+            Assertions.assertArrayEquals(new Double[] {250.0}, loaded.getWalletTable(TableType.UTXOS).getWidths());
+            Assertions.assertArrayEquals(new Double[] {300.0}, loaded.getWalletTable(TableType.RECEIVE_ADDRESSES).getWidths());
+        } finally {
+            verified.closeAndWait();
+        }
+    }
+
+    /**
+     * A transaction found through a wallet can be that of one of its nested wallets, which has its own rows
+     */
+    @Test
+    public void labelOfANestedWalletTransactionDoesNotReplaceThoseOfItsMaster() throws Exception {
+        Persistence persistence = PersistenceType.DB.getInstance();
+        Storage storage = createStorage(persistence, "Master");
+        Wallet wallet = createSeedWallet("Master");
+        wallet.setStoredBlockHeight(900_000);
+        Wallet nested = addNestedWallet(wallet);
+        storage.saveWallet(wallet);
+        storage.saveWallet(nested);
+        receivePayments(persistence, storage, wallet, 0, 3);
+        for(int index = 0; index < 3; index++) {
+            setTransactionLabel(persistence, storage, wallet, wallet.getTransactions().get(getPaymentTxid(wallet, index)), "Payment " + index);
+        }
+        receivePayments(persistence, storage, nested, 0, 2);
+        Map<Sha256Hash, String> expected = getTransactionLabels(wallet);
+
+        BlockTransaction nestedTransaction = wallet.getWalletTransaction(getPaymentTxid(nested, 1));
+        Assertions.assertSame(nested.getTransactions().get(getPaymentTxid(nested, 1)), nestedTransaction);
+        setTransactionLabel(persistence, storage, wallet, nestedTransaction, "Contact");
+        storage.closeAndWait();
+
+        assertStoredTransactions(storage.getWalletFile(), expected);
+    }
+
+    @Test
+    public void walletConfigOfAWalletLoadedFromAnotherFileIsStored() throws Exception {
+        assertLoadedWalletConfigStored(false);
+    }
+
+    @Test
+    public void walletConfigChangesOfAWalletLoadedFromAnotherFileAreStored() throws Exception {
+        assertLoadedWalletConfigStored(true);
+    }
+
+    private void assertLoadedWalletConfigStored(boolean change) throws Exception {
+        Storage storage = createStorage(PersistenceType.DB.getInstance(), "Exported");
+        Wallet wallet = createWallet("Exported");
+        wallet.setWalletConfig(new WalletConfig(new byte[] {1, 2, 3}, true, false));
+        storage.saveWallet(wallet);
+        storage.closeAndWait();
+
+        //As a wallet file is imported
+        Storage exported = new Storage(PersistenceType.DB, storage.getWalletFile());
+        Wallet imported = exported.loadUnencryptedWallet().getWallet();
+        exported.closeAndWait();
+        Persistence importedPersistence = PersistenceType.DB.getInstance();
+        Storage importedStorage = createStorage(importedPersistence, "Imported");
+        importedStorage.saveWallet(imported);
+        if(change) {
+            imported.getWalletConfig().setUsePayNym(true);
+            ((DbPersistence)importedPersistence).walletConfigChanged(new WalletConfigChangedEvent(imported));
+            importedPersistence.updateWallet(importedStorage, imported);
+        }
+        importedStorage.closeAndWait();
+
+        Assertions.assertEquals(1, countRows(importedStorage.getWalletFile(), "wallet_master.walletConfig"));
+        Storage verified = new Storage(PersistenceType.DB, importedStorage.getWalletFile());
+        try {
+            WalletConfig walletConfig = verified.loadUnencryptedWallet().getWallet().getWalletConfig();
+            Assertions.assertArrayEquals(new byte[] {1, 2, 3}, walletConfig.getIconData());
+            Assertions.assertEquals(change, walletConfig.isUsePayNym());
+        } finally {
+            verified.closeAndWait();
+        }
     }
 
     @Test

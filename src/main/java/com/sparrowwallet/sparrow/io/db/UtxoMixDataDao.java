@@ -44,11 +44,11 @@ public interface UtxoMixDataDao {
     default void addOrUpdate(Wallet wallet, Sha256Hash hash, UtxoMixData utxoMixData) {
         Map<Sha256Hash, UtxoMixData> existing = getForHash(hash.getBytes());
 
-        if(existing.isEmpty() && utxoMixData.getId() == null) {
+        if(existing.isEmpty()) {
             long id = insertUtxoMixData(hash.getBytes(), utxoMixData.getMixesDone(), utxoMixData.getExpired(), wallet.getId());
             utxoMixData.setId(id);
         } else {
-            Long existingId = existing.get(hash) != null ? existing.get(hash).getId() : utxoMixData.getId();
+            Long existingId = existing.get(hash).getId();
             updateUtxoMixData(hash.getBytes(), utxoMixData.getMixesDone(), utxoMixData.getExpired(), wallet.getId(), existingId);
             utxoMixData.setId(existingId);
         }

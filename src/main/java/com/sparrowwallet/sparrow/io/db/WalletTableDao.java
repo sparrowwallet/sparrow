@@ -38,12 +38,12 @@ public interface WalletTableDao {
     default void addOrUpdate(Wallet wallet, TableType tableType, WalletTable walletTable) {
         Map<TableType, WalletTable> existing = getForTypeId(tableType.ordinal());
 
-        if(existing.isEmpty() && walletTable.getId() == null) {
+        if(existing.isEmpty()) {
             long id = insertWalletTable(walletTable.getTableType().ordinal(), walletTable.getWidths(),
                     walletTable.getSortColumn(), walletTable.getSortDirection().ordinal(), wallet.getId());
             walletTable.setId(id);
         } else {
-            Long existingId = existing.get(tableType) != null ? existing.get(tableType).getId() : walletTable.getId();
+            Long existingId = existing.get(tableType).getId();
             updateWalletTable(walletTable.getTableType().ordinal(), walletTable.getWidths(),
                     walletTable.getSortColumn(), walletTable.getSortDirection().ordinal(), wallet.getId(), existingId);
             walletTable.setId(existingId);

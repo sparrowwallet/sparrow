@@ -21,6 +21,7 @@ public interface WalletConfigDao {
 
     default void addWalletConfig(Wallet wallet) {
         if(wallet.getWalletConfig() != null) {
+            wallet.getWalletConfig().setId(null);
             addOrUpdate(wallet, wallet.getWalletConfig());
         }
     }

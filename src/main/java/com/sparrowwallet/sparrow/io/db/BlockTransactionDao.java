@@ -36,8 +36,8 @@ public interface BlockTransactionDao {
     @SqlUpdate("update blockTransaction set txid = ?, hash = ?, height = ?, date = ?, fee = ?, label = ?, transaction = ?, blockHash = ?, wallet = ? where id = ?")
     void updateBlockTransaction(byte[] txid, byte[] hash, int height, Date date, Long fee, String label, byte[] transaction, byte[] blockHash, long wallet, long id);
 
-    @SqlUpdate("update blockTransaction set label = :label where id = :id")
-    void updateLabel(@Bind("id") long id, @Bind("label") String label);
+    @SqlUpdate("update blockTransaction set label = :label where txid = :txid")
+    void updateLabel(@Bind("txid") byte[] txid, @Bind("label") String label);
 
     @SqlUpdate("delete from blockTransaction where wallet = ?")
     void clear(long wallet);
@@ -67,13 +67,14 @@ public interface BlockTransactionDao {
     default void addOrUpdate(Wallet wallet, Sha256Hash txid, BlockTransaction blkTx) {
         Map<Sha256Hash, BlockTransaction> existing = getForTxId(txid.getBytes());
 
-        if(existing.isEmpty() && blkTx.getId() == null) {
+        //The transaction may be held by a copy of the wallet saved to another file, or by another wallet in this one, so its id may be that of a row elsewhere
+        if(existing.isEmpty()) {
             long id = insertBlockTransaction(txid.getBytes(), blkTx.getHash().getBytes(), blkTx.getHeight(), blkTx.getDate(), blkTx.getFee(), truncate(blkTx.getLabel()),
                     blkTx.getTransaction() == null ? null : blkTx.getTransaction().bitcoinSerialize(),
                     blkTx.getBlockHash() == null ? null : blkTx.getBlockHash().getBytes(), wallet.getId());
             blkTx.setId(id);
         } else {
-            Long existingId = existing.get(txid) != null ? existing.get(txid).getId() : blkTx.getId();
+            Long existingId = existing.get(txid).getId();
             updateBlockTransaction(txid.getBytes(), blkTx.getHash().getBytes(), blkTx.getHeight(), blkTx.getDate(), blkTx.getFee(), truncate(blkTx.getLabel()),
                     blkTx.getTransaction() == null ? null : blkTx.getTransaction().bitcoinSerialize(),
                     blkTx.getBlockHash() == null ? null : blkTx.getBlockHash().getBytes(), wallet.getId(), existingId);
