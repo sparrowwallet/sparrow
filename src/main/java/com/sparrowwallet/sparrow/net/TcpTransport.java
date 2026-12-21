@@ -73,6 +73,7 @@ public class TcpTransport implements CloseableTransport, TimeoutCounter {
     private volatile boolean running = false;
     private volatile boolean reading = true;
     private volatile boolean closed = false;
+    private volatile boolean notificationsEnabled = false;
     private boolean firstRead = true;
     private int readTimeoutIndex;
     private volatile int timeoutCount;
@@ -278,9 +279,9 @@ public class TcpTransport implements CloseableTransport, TimeoutCounter {
                 String received = readInputStream(in);
                 wireLog.info("< " + received);
                 MessageType messageType = getMessageType(received);
-                if(messageType == MessageType.SUBSCRIPTION_NOTIFICATION) {
+                if(messageType == MessageType.SUBSCRIPTION_NOTIFICATION && notificationsEnabled) {
                     jsonRpcServer.handle(received, subscriptionService);
-                } else if(messageType == MessageType.OTHER_NOTIFICATION) {
+                } else if(messageType != MessageType.RESPONSE) {
                     warnUnhandledNotification();
                 } else {
                     deliverResponse(received);
@@ -431,6 +432,11 @@ public class TcpTransport implements CloseableTransport, TimeoutCounter {
         if(socket != null) {
             socket.close();
         }
+    }
+
+    //A connection has nothing to be notified of until it subscribes, and one made only to test a server never does
+    public void enableNotifications() {
+        notificationsEnabled = true;
     }
 
     public boolean isRequestPending() {

@@ -326,7 +326,13 @@ public class ElectrumServer {
     }
 
     public BlockHeaderTip subscribeBlockHeaders() throws ServerException {
-        return electrumServerRpc.subscribeBlockHeaders(getTransport());
+        //This is the first subscription of a connection, so notifications the server sends before it, or on a connection that never subscribes, are not passed on
+        CloseableTransport closeableTransport = getTransport();
+        if(closeableTransport instanceof TcpTransport tcpTransport) {
+            tcpTransport.enableNotifications();
+        }
+
+        return electrumServerRpc.subscribeBlockHeaders(closeableTransport);
     }
 
     public static synchronized boolean isConnected() {
