@@ -1,12 +1,16 @@
 package com.sparrowwallet.sparrow.io.bbqr;
 
 import com.google.common.io.BaseEncoding;
-import com.jcraft.jzlib.*;
+import com.jcraft.jzlib.Deflater;
+import com.jcraft.jzlib.DeflaterOutputStream;
+import com.jcraft.jzlib.JZlib;
 import com.sparrowwallet.drongo.Utils;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.util.Locale;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 public enum BBQREncoding {
     HEX("H") {
@@ -67,12 +71,10 @@ public enum BBQREncoding {
 
         @Override
         public byte[] inflate(byte[] data) throws BBQREncodingException {
-            try {
-                Inflater inflater = new Inflater(10, true);
-                ByteArrayInputStream in = new ByteArrayInputStream(data);
-                InflaterInputStream zIn = new InflaterInputStream(in, inflater);
+            //The JDK reads any window size, but can only compress with the largest, so jzlib is used to write the 1024 byte window BBQr specifies
+            Inflater inflater = new Inflater(true);
+            try(InflaterInputStream zIn = new InflaterInputStream(new ByteArrayInputStream(data), inflater)) {
                 byte[] decoded = zIn.readNBytes(MAX_INFLATED_SIZE + 1);
-                zIn.close();
 
                 if(decoded.length > MAX_INFLATED_SIZE) {
                     throw new BBQREncodingException("Decompressed data exceeds " + (MAX_INFLATED_SIZE / (1024 * 1024)) + " MiB");
@@ -83,6 +85,8 @@ public enum BBQREncoding {
                 throw e;
             } catch(Exception e) {
                 throw new BBQREncodingException("Error inflating with zlib", e);
+            } finally {
+                inflater.end();
             }
         }
 
