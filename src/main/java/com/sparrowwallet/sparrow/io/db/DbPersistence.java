@@ -2,17 +2,24 @@ package com.sparrowwallet.sparrow.io.db;
 
 import com.google.common.eventbus.Subscribe;
 import com.sparrowwallet.drongo.IOUtils;
+import com.sparrowwallet.drongo.KeyDerivation;
+import com.sparrowwallet.drongo.Network;
 import com.sparrowwallet.drongo.Utils;
+import com.sparrowwallet.drongo.bip47.PaymentCode;
 import com.sparrowwallet.drongo.crypto.Argon2KeyDeriver;
 import com.sparrowwallet.drongo.crypto.AsymmetricKeyDeriver;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.crypto.InvalidPasswordException;
+import com.sparrowwallet.drongo.policy.Policy;
+import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.HashIndex;
+import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.*;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.*;
 import com.sparrowwallet.sparrow.io.*;
+import com.sparrowwallet.sparrow.paynym.PayNym;
 import com.sparrowwallet.sparrow.wallet.*;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -174,7 +181,8 @@ public class DbPersistence implements Persistence {
                 throw new StorageException("The wallet file was corrupted. Check the backups folder for previous copies.");
             }
 
-            Map<WalletAndKey, Storage> childWallets = loadChildWallets(storage, masterWallet, encryptionKey, removedTxids);
+            List<String> skippedAccounts = new ArrayList<>();
+            Map<WalletAndKey, Storage> childWallets = loadChildWallets(storage, masterWallet, encryptionKey, removedTxids, skippedAccounts);
             validateFile(storage, encryptionKey);
             masterWallet.setChildWallets(childWallets.keySet().stream().map(WalletAndKey::getWallet).collect(Collectors.toList()));
 
@@ -198,6 +206,10 @@ public class DbPersistence implements Persistence {
 
             createUpdateExecutor(masterWallet);
 
+            if(!skippedAccounts.isEmpty()) {
+                EventManager.get().post(new WalletAccountsSkippedEvent(masterWallet, skippedAccounts));
+            }
+
             return new WalletAndKey(masterWallet, encryptionKey, keyDeriver, childWallets);
         } catch(StorageException | RuntimeException e) {
             closeDataSource();
@@ -205,29 +217,139 @@ public class DbPersistence implements Persistence {
         }
     }
 
-    private Map<WalletAndKey, Storage> loadChildWallets(Storage storage, Wallet masterWallet, ECKey encryptionKey, Set<Sha256Hash> removedTxids) throws StorageException {
+    private Map<WalletAndKey, Storage> loadChildWallets(Storage storage, Wallet masterWallet, ECKey encryptionKey, Set<Sha256Hash> removedTxids,
+                                                        List<String> skippedAccounts) throws StorageException {
         Jdbi jdbi = getJdbi(storage, getFilePassword(encryptionKey));
         List<String> schemas = jdbi.withHandle(handle -> {
            return handle.createQuery("show schemas").mapTo(String.class).list();
         });
 
         List<String> childSchemas = schemas.stream().filter(schema -> schema.startsWith(WALLET_SCHEMA_PREFIX) && !schema.equals(MASTER_SCHEMA)).collect(Collectors.toList());
-        Map<WalletAndKey, Storage> childWallets = new TreeMap<>();
-        for(String schema : childSchemas) {
-            migrate(storage, schema, encryptionKey);
+        //Queried once for all schemas, since the cost of a query here grows with the whole file
+        Map<String, Set<String>> schemaTables = childSchemas.isEmpty() ? Collections.emptyMap() : getSchemaTables(jdbi);
 
-            Jdbi childJdbi = getJdbi(storage, getFilePassword(encryptionKey));
-            Wallet wallet = childJdbi.withHandle(handle -> {
-                WalletDao walletDao = handle.attach(WalletDao.class);
-                Wallet childWallet = walletDao.getMainWallet(schema, null, removedTxids);
-                childWallet.setName(schema.substring(WALLET_SCHEMA_PREFIX.length()));
-                childWallet.setMasterWallet(masterWallet);
-                return childWallet;
-            });
-            childWallets.put(new WalletAndKey(wallet, encryptionKey, keyDeriver, Collections.emptyMap()), storage);
+        Map<WalletAndKey, Storage> childWallets = new TreeMap<>();
+        Set<String> unsavedNestedNames = new HashSet<>();
+        for(String schema : childSchemas) {
+            //An account that was not completely saved has no wallet to load, and may not be able to be migrated. The other wallets in the file are unaffected
+            boolean saved = schemaTables.getOrDefault(schema, Collections.emptySet()).contains("wallet")
+                    && jdbi.withHandle(handle -> handle.attach(WalletDao.class).hasMainWallet(schema));
+            if(saved) {
+                migrate(storage, schema, encryptionKey);
+                //Saving an account again removes its tables one at a time, so once migrated it may have a wallet and still not have all of the tables the master wallet has
+                Set<String> masterTables = schemaTables.get(MASTER_SCHEMA);
+                saved = schemaTables.get(schema).containsAll(masterTables) || getSchemaTables(jdbi).get(schema).containsAll(masterTables);
+            }
+
+            String childName = schema.substring(WALLET_SCHEMA_PREFIX.length());
+            if(saved) {
+                Jdbi childJdbi = getJdbi(storage, getFilePassword(encryptionKey));
+                Wallet wallet = childJdbi.withHandle(handle -> {
+                    WalletDao walletDao = handle.attach(WalletDao.class);
+                    Wallet childWallet = walletDao.getMainWallet(schema, null, removedTxids);
+                    childWallet.setName(childName);
+                    childWallet.setMasterWallet(masterWallet);
+                    return childWallet;
+                });
+                childWallets.put(new WalletAndKey(wallet, encryptionKey, keyDeriver, Collections.emptyMap()), storage);
+            } else if(supportsNestedWallets(masterWallet) && getNestedPaymentCode(childName) != null) {
+                unsavedNestedNames.add(childName);
+            } else {
+                log.warn("Not loading account " + childName + " as it was not completely saved");
+                skippedAccounts.add(childName);
+            }
+        }
+
+        if(supportsNestedWallets(masterWallet)) {
+            List<Wallet> nestedWallets = childWallets.keySet().stream().map(WalletAndKey::getWallet).filter(Wallet::isNested).toList();
+            for(Wallet nestedWallet : getMissingNestedWallets(masterWallet, nestedWallets, unsavedNestedNames)) {
+                log.warn("Restoring a " + nestedWallet.getScriptType().getName() + " wallet of a contact as it was not completely saved");
+                try {
+                    cleanAndAddWallet(storage, nestedWallet, getFilePassword(encryptionKey));
+                } catch(StorageException | RuntimeException e) {
+                    log.error("Error saving restored wallet", e);
+                }
+                childWallets.put(new WalletAndKey(nestedWallet, encryptionKey, keyDeriver, Collections.emptyMap()), storage);
+            }
         }
 
         return childWallets;
+    }
+
+    private static boolean supportsNestedWallets(Wallet masterWallet) {
+        return masterWallet.getPolicyType() == PolicyType.SINGLE_HD && PaymentCode.SEGWIT_SCRIPT_TYPES.contains(masterWallet.getScriptType())
+                && (masterWallet.getNetwork() == null || masterWallet.getNetwork() == Network.getCanonical());
+    }
+
+    private static PaymentCode getNestedPaymentCode(String walletName) {
+        for(ScriptType scriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+            if(walletName.startsWith(scriptType + "-")) {
+                try {
+                    PaymentCode paymentCode = new PaymentCode(walletName.substring((scriptType + "-").length()));
+                    return paymentCode.isValid() ? paymentCode : null;
+                } catch(Exception e) {
+                    return null;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A nested wallet is stored without keys or anything else not known from its name and the master wallet, so one that was not completely saved can be created again.
+     * A contact is given a nested wallet for every script type, except in a legacy wallet where one that cannot receive to segwit addresses is given a legacy wallet only.
+     * As this is only known from PayNym, a contact there with nothing but a legacy wallet is given the others only if that was not completely saved and PayNym is not used.
+     */
+    private static List<Wallet> getMissingNestedWallets(Wallet masterWallet, List<Wallet> nestedWallets, Set<String> unsavedNestedNames) {
+        Map<PaymentCode, String> nymNames = new LinkedHashMap<>();
+        nestedWallets.forEach(nestedWallet -> nymNames.putIfAbsent(nestedWallet.getKeystores().getFirst().getExternalPaymentCode(), PayNym.getNymName(nestedWallet)));
+        unsavedNestedNames.stream().map(DbPersistence::getNestedPaymentCode).forEach(paymentCode -> nymNames.putIfAbsent(paymentCode, null));
+        Set<String> nestedNames = nestedWallets.stream().map(Wallet::getName).collect(Collectors.toSet());
+
+        List<Wallet> missingWallets = new ArrayList<>();
+        for(PaymentCode paymentCode : nymNames.keySet()) {
+            String nymName = nymNames.get(paymentCode) == null ? paymentCode.toAbbreviatedString() : nymNames.get(paymentCode);
+            List<ScriptType> missingTypes = PaymentCode.SEGWIT_SCRIPT_TYPES.stream().filter(scriptType -> !nestedNames.contains(scriptType + "-" + paymentCode)).toList();
+            boolean legacyOnly = masterWallet.getScriptType() == ScriptType.P2PKH && PaymentCode.SEGWIT_SCRIPT_TYPES.stream().filter(scriptType -> scriptType != ScriptType.P2PKH)
+                    .map(scriptType -> scriptType + "-" + paymentCode).noneMatch(name -> nestedNames.contains(name) || unsavedNestedNames.contains(name));
+            if(legacyOnly && (!missingTypes.contains(ScriptType.P2PKH) || Config.get().isUsePayNym())) {
+                missingTypes = missingTypes.stream().filter(scriptType -> scriptType == ScriptType.P2PKH).toList();
+            }
+
+            for(ScriptType scriptType : missingTypes) {
+                missingWallets.add(createNestedWallet(masterWallet, paymentCode, scriptType, nymName + " " + scriptType.getName()));
+            }
+        }
+
+        return missingWallets;
+    }
+
+    //As created by Wallet.addChildWallet, without the keys. These are not stored, and are set from the master wallet once it is opened
+    private static Wallet createNestedWallet(Wallet masterWallet, PaymentCode paymentCode, ScriptType scriptType, String label) {
+        Wallet nestedWallet = new Wallet(scriptType + "-" + paymentCode);
+        nestedWallet.setLabel(label);
+        nestedWallet.setPolicyType(PolicyType.SINGLE_HD);
+        nestedWallet.setScriptType(scriptType);
+        nestedWallet.setGapLimit(5);
+
+        Keystore keystore = new Keystore("BIP47");
+        keystore.setSource(KeystoreSource.SW_PAYMENT_CODE);
+        keystore.setWalletModel(WalletModel.SPARROW);
+        keystore.setKeyDerivation(new KeyDerivation(null, KeyDerivation.getBip47Derivation(masterWallet.getAccountIndex())));
+        keystore.setExternalPaymentCode(paymentCode);
+
+        nestedWallet.getKeystores().add(keystore);
+        nestedWallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, masterWallet.getScriptType(), nestedWallet.getKeystores(), 1));
+        nestedWallet.setMasterWallet(masterWallet);
+
+        return nestedWallet;
+    }
+
+    private Map<String, Set<String>> getSchemaTables(Jdbi jdbi) {
+        return jdbi.withHandle(handle -> handle.createQuery("SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES")
+                .map((rs, _) -> Map.entry(rs.getString(1), rs.getString(2)))
+                .collect(Collectors.groupingBy(Map.Entry::getKey, Collectors.mapping(Map.Entry::getValue, Collectors.toSet()))));
     }
 
     @Override
@@ -619,7 +741,9 @@ public class DbPersistence implements Persistence {
         Jdbi jdbi = getJdbi(storage, password);
         jdbi.useHandle(handle -> {
             WalletDao walletDao = handle.attach(WalletDao.class);
-            walletDao.addWallet(schema, wallet);
+            //The rest is left out of the transaction, as the previous wallet has already been removed and its seed should be back in the file as soon as possible
+            handle.useTransaction(_ -> walletDao.addWalletKeystores(schema, wallet));
+            walletDao.addWalletData(schema, wallet);
         });
 
         if(wallet.isMasterWallet()) {

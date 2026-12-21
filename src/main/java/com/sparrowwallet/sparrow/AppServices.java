@@ -1626,6 +1626,16 @@ public class AppServices {
     }
 
     @Subscribe
+    public void walletAccountsSkipped(WalletAccountsSkippedEvent event) {
+        String accountNames = String.join(", ", event.getAccountNames());
+        String content = "Sparrow was closed before the following accounts were completely saved, and they could not be opened: " + accountNames + ".\n\n" +
+                "To restore an account, add it again with Add Account in the Settings tab. " +
+                "If its gap limit had been increased, increase it again in the Advanced settings to show all of its funds. " +
+                "Its labels are not restored, but may be in a previous copy of the wallet in the backups folder.";
+        Platform.runLater(() -> showErrorDialog("Accounts not opened in " + event.getMasterWallet().getName(), content));
+    }
+
+    @Subscribe
     public void mempoolRateSizes(MempoolRateSizesUpdatedEvent event) {
         if(event.getMempoolRateSizes() != null) {
             addMempoolRateSizes(event.getMempoolRateSizes());

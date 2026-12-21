@@ -14,6 +14,7 @@ import com.sparrowwallet.sparrow.io.StorageException;
 import com.sparrowwallet.sparrow.io.WalletAndKey;
 import com.sparrowwallet.sparrow.terminal.ModalDialog;
 import com.sparrowwallet.sparrow.terminal.SparrowTerminal;
+import com.sparrowwallet.sparrow.terminal.SparrowTextGui;
 import javafx.application.Platform;
 import javafx.scene.control.ButtonType;
 import org.slf4j.Logger;
@@ -120,8 +121,14 @@ public class LoadWallet implements Runnable {
             }
             if(walletAndKey.getWallet().isMasterWallet()) {
                 SparrowTerminal.get().getGuiThread().invokeLater(() -> {
-                    SparrowTerminal.get().getGui().removeWindow(loadingDialog);
-                    getOpeningDialog(storage, walletAndKey.getWallet()).showDialog(SparrowTerminal.get().getGui());
+                    SparrowTextGui gui = SparrowTerminal.get().getGui();
+                    gui.removeWindow(loadingDialog);
+                    //A message about the wallet shown while it was loading is to be read first, so it is kept above the dialog for the opened wallet
+                    Window activeWindow = gui.getActiveWindow();
+                    gui.addWindow(getOpeningDialog(storage, walletAndKey.getWallet()));
+                    if(activeWindow instanceof MessageDialog) {
+                        gui.setActiveWindow(activeWindow);
+                    }
                 });
             }
         } catch(Exception e) {

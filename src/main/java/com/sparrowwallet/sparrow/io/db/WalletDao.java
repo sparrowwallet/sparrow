@@ -66,6 +66,9 @@ public interface WalletDao {
     @RegisterRowMapper(WalletMapper.class)
     List<Wallet> loadChildWallets();
 
+    @SqlQuery("select exists (select 1 from wallet inner join keystore on keystore.wallet = wallet.id where wallet.id = 1)")
+    boolean mainWalletExists();
+
     @SqlUpdate("insert into wallet (name, label, network, policyType, scriptType, storedBlockHeight, gapLimit, watchLast, birthDate, birthHeight, defaultPolicy) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     @GetGeneratedKeys("id")
     long insert(String name, String label, int network, int policyType, int scriptType, Integer storedBlockHeight, Integer gapLimit, Integer watchLast, Date birthDate, Integer birthHeight, long defaultPolicy);
@@ -102,6 +105,15 @@ public interface WalletDao {
             }
 
             return mainWallet;
+        } finally {
+            setSchema(DbPersistence.DEFAULT_SCHEMA);
+        }
+    }
+
+    default boolean hasMainWallet(String schema) {
+        try {
+            setSchema(schema);
+            return mainWalletExists();
         } finally {
             setSchema(DbPersistence.DEFAULT_SCHEMA);
         }
@@ -175,7 +187,8 @@ public interface WalletDao {
         wallet.getUtxoMixes().putAll(utxoMixes);
     }
 
-    default void addWallet(String schema, Wallet wallet) {
+    //Adds what the addresses of the wallet are derived from. A wallet with only some of its keystores can be valid with other addresses, so this is called in a transaction
+    default void addWalletKeystores(String schema, Wallet wallet) {
         try {
             setSchema(schema);
             createPolicyDao().addPolicy(wallet.getDefaultPolicy());
@@ -184,6 +197,14 @@ public interface WalletDao {
             wallet.setId(id);
 
             createKeystoreDao().addKeystores(wallet);
+        } finally {
+            setSchema(DbPersistence.DEFAULT_SCHEMA);
+        }
+    }
+
+    default void addWalletData(String schema, Wallet wallet) {
+        try {
+            setSchema(schema);
             createWalletNodeDao().addWalletNodes(wallet);
             createBlockTransactionDao().addBlockTransactions(wallet);
             createDetachedLabelDao().clearAndAddAll(wallet);

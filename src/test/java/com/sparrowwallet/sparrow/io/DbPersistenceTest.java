@@ -33,6 +33,7 @@ import com.sparrowwallet.drongo.wallet.WalletModel;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
 import com.sparrowwallet.sparrow.event.KeystoreEncryptionChangedEvent;
+import com.sparrowwallet.sparrow.event.WalletAccountsSkippedEvent;
 import com.sparrowwallet.sparrow.event.WalletBlockHeightChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletExternalOutputLabelsChangedEvent;
@@ -43,6 +44,7 @@ import com.sparrowwallet.sparrow.event.WalletPasswordChangeFailedEvent;
 import com.sparrowwallet.sparrow.event.WalletTransactionsRemovedEvent;
 import com.sparrowwallet.sparrow.io.db.DbPersistence;
 import com.sparrowwallet.sparrow.wallet.NodeEntry;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
@@ -52,7 +54,9 @@ import org.junit.jupiter.api.function.Executable;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
@@ -63,6 +67,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Currency;
 import java.util.Date;
@@ -305,6 +310,470 @@ public class DbPersistenceTest {
             Assertions.assertEquals(2, loadedWallet.getChildWallets().size());
         } finally {
             loaded.closeAndWait();
+        }
+    }
+
+    private static String getUrl(File walletFile) {
+        String path = walletFile.getAbsolutePath();
+        return "jdbc:h2:" + path.substring(0, path.length() - ".mv.db".length()) + ";DATABASE_TO_UPPER=false;DB_CLOSE_ON_EXIT=FALSE";
+    }
+
+    private static Connection openDatabase(File walletFile) throws Exception {
+        return openDatabase(walletFile, "");
+    }
+
+    private static Connection openDatabase(File walletFile, String filePassword) throws Exception {
+        return DriverManager.getConnection(getUrl(walletFile) + (filePassword.isEmpty() ? "" : ";CIPHER=AES"), "sa", filePassword.isEmpty() ? "" : filePassword + " ");
+    }
+
+    private static PaymentCode createPaymentCode(int number) {
+        byte[] hash = Sha256Hash.hash(new byte[] {(byte)number});
+        return new PaymentCode(ECKey.fromPrivate(hash).getPubKey(), Sha256Hash.hash(hash));
+    }
+
+    //The rows written for a wallet, other than their ids
+    private static List<String> getWalletRows(Connection connection, String schema) throws Exception {
+        List<String> rows = new ArrayList<>();
+        try(Statement statement = connection.createStatement()) {
+            for(String table : List.of("policy", "wallet", "keystore")) {
+                try(ResultSet resultSet = statement.executeQuery("select * from \"" + schema + "\".\"" + table + "\"")) {
+                    while(resultSet.next()) {
+                        for(int i = 1; i <= resultSet.getMetaData().getColumnCount(); i++) {
+                            rows.add(table + "." + resultSet.getMetaData().getColumnName(i) + "=" + resultSet.getString(i));
+                        }
+                    }
+                }
+            }
+        }
+
+        return rows;
+    }
+
+    private static Set<String> getChildNames(Wallet wallet) {
+        return wallet.getChildWallets().stream().map(Wallet::getName).collect(Collectors.toSet());
+    }
+
+    //Runs the migrations the wallet file schemas are created with, stopping after the given number of statements
+    private static void createPartialSchema(Statement statement, String schema, int statements) throws Exception {
+        statement.execute("create schema \"" + schema + "\"");
+        statement.execute("set schema \"" + schema + "\"");
+        int count = 0;
+        for(String script : List.of("V1__Initial.sql", "V2__Whirlpool.sql", "V3__Account.sql")) {
+            try(InputStream inputStream = DbPersistence.class.getResourceAsStream("/" + DbPersistence.MIGRATION_RESOURCES_DIR + script)) {
+                for(String sql : new String(inputStream.readAllBytes(), StandardCharsets.UTF_8).split(";")) {
+                    if(!sql.isBlank() && count++ < statements) {
+                        statement.execute(sql);
+                    }
+                }
+            }
+        }
+        statement.execute("set schema PUBLIC");
+    }
+
+    @Test
+    public void completeAccountsAndNestedWalletsAllLoad() throws Exception {
+        Storage storage = createUnencryptedWallet("Savings");
+        Wallet wallet = createSeedWallet("Savings");
+        storage.saveWallet(wallet);
+        for(StandardAccount account : List.of(StandardAccount.ACCOUNT_1, StandardAccount.ACCOUNT_2, StandardAccount.WHIRLPOOL_POSTMIX)) {
+            storage.saveWallet(wallet.addChildWallet(account));
+        }
+        for(int i = 1; i <= 2; i++) {
+            for(ScriptType scriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+                storage.saveWallet(wallet.addChildWallet(createPaymentCode(i), scriptType, "contact " + i));
+            }
+        }
+        storage.closeAndWait();
+
+        AccountsSkippedListener listener = new AccountsSkippedListener();
+        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loadedWallet = loaded.loadUnencryptedWallet().getWallet();
+            loaded.restorePublicKeysFromSeed(loadedWallet, null);
+            Assertions.assertEquals(9, loadedWallet.getChildWallets().size());
+            Assertions.assertEquals(getChildNames(wallet), getChildNames(loadedWallet));
+            for(Wallet childWallet : loadedWallet.getChildWallets()) {
+                loaded.restorePublicKeysFromSeed(childWallet, null);
+                childWallet.checkWallet();
+                Wallet savedWallet = wallet.getChildWallet(childWallet.getName());
+                Assertions.assertEquals(new WalletNode(savedWallet, KeyPurpose.RECEIVE, 0).getAddress(), new WalletNode(childWallet, KeyPurpose.RECEIVE, 0).getAddress());
+            }
+            Assertions.assertEquals(List.of(), listener.skipped);
+        } finally {
+            loaded.closeAndWait();
+            listener.close();
+        }
+    }
+
+    @Test
+    public void accountsNotCompletelySavedAreSkippedAndCanBeSavedAgain() throws Exception {
+        Storage storage = createUnencryptedWallet("Savings");
+        Wallet wallet = createSeedWallet("Savings");
+        storage.saveWallet(wallet);
+        storage.saveWallet(wallet.addChildWallet(StandardAccount.ACCOUNT_1));
+        Wallet migrated = wallet.addChildWallet(StandardAccount.ACCOUNT_2);
+        storage.saveWallet(migrated);
+        Wallet withoutKeystore = wallet.addChildWallet(StandardAccount.ACCOUNT_3);
+        storage.saveWallet(withoutKeystore);
+        PaymentCode paymentCode = createPaymentCode(1);
+        Wallet nested = wallet.addChildWallet(paymentCode, ScriptType.P2PKH, "contact");
+        storage.saveWallet(nested);
+        Wallet unfinishedNested = wallet.addChildWallet(paymentCode, ScriptType.P2WPKH, "contact");
+        storage.saveWallet(unfinishedNested);
+        storage.closeAndWait();
+
+        //An account is saved by creating its schema, running each migration and then writing its rows, any of which can be the last to reach the file
+        List<Integer> statementCounts = List.of(0, 1, 7, 8, 12, 22, 24);
+        try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement()) {
+            statement.execute("set referential_integrity false");
+            for(Wallet account : List.of(migrated, unfinishedNested)) {
+                Assertions.assertEquals(1, statement.executeUpdate("delete from \"wallet_" + account.getName() + "\".\"wallet\""));
+            }
+            Assertions.assertEquals(1, statement.executeUpdate("delete from \"wallet_" + withoutKeystore.getName() + "\".\"keystore\""));
+            for(int i = 0; i < statementCounts.size(); i++) {
+                createPartialSchema(statement, "wallet_Account #" + (4 + i), statementCounts.get(i));
+            }
+        }
+
+        AccountsSkippedListener listener = new AccountsSkippedListener();
+        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loadedWallet = loaded.loadUnencryptedWallet().getWallet();
+            loaded.restorePublicKeysFromSeed(loadedWallet, null);
+            Assertions.assertTrue(loadedWallet.isValid());
+            Set<String> nestedNames = PaymentCode.SEGWIT_SCRIPT_TYPES.stream().map(scriptType -> scriptType + "-" + paymentCode).collect(Collectors.toSet());
+            Assertions.assertEquals(4, loadedWallet.getChildWallets().size());
+            Assertions.assertTrue(getChildNames(loadedWallet).containsAll(nestedNames));
+            Assertions.assertNotNull(loadedWallet.getChildWallet(StandardAccount.ACCOUNT_1.getName()));
+
+            //The nested wallets are restored, so only the accounts are reported
+            Assertions.assertEquals(1, listener.skipped.size());
+            Assertions.assertEquals(Set.of("Account #2", "Account #3", "Account #4", "Account #5", "Account #6", "Account #7", "Account #8", "Account #9", "Account #10"),
+                    Set.copyOf(listener.skipped.getFirst()));
+
+            for(int i = 2; i <= 10; i++) {
+                loaded.saveWallet(loadedWallet.addChildWallet(StandardAccount.valueOf("ACCOUNT_" + i)));
+            }
+        } finally {
+            loaded.closeAndWait();
+        }
+
+        listener.skipped.clear();
+        Storage reloaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertEquals(13, reloaded.loadUnencryptedWallet().getWallet().getChildWallets().size());
+            Assertions.assertEquals(List.of(), listener.skipped);
+        } finally {
+            reloaded.closeAndWait();
+            listener.close();
+        }
+    }
+
+    @Test
+    public void nestedWalletsNotCompletelySavedAreRestored() throws Exception {
+        for(String password : new String[] {null, "pass"}) {
+            for(ScriptType masterScriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+                String name = "Savings" + masterScriptType + password;
+                Storage storage = createUnencryptedWallet(name);
+                Wallet wallet = createSeedWallet(name, masterScriptType);
+                String filePassword = "";
+                if(password != null) {
+                    ECKey encryptionPubKey = ECKey.fromPublicOnly(storage.getKeyDeriver().deriveECKey(password));
+                    storage.setEncryptionPubKey(encryptionPubKey);
+                    filePassword = Utils.bytesToHex(encryptionPubKey.getPubKey());
+                }
+                storage.saveWallet(wallet);
+                Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+                storage.saveWallet(account);
+
+                //One contact without its last wallet, and another without any
+                PaymentCode partial = createPaymentCode(1);
+                PaymentCode missing = createPaymentCode(2);
+                Map<String, Address> addresses = new HashMap<>();
+                for(ScriptType scriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+                    for(Wallet nested : List.of(wallet.addChildWallet(partial, scriptType, "contact " + scriptType.getName()),
+                            wallet.addChildWallet(missing, scriptType, missing.toAbbreviatedString() + " " + scriptType.getName()))) {
+                        storage.saveWallet(nested);
+                        addresses.put(nested.getName(), new WalletNode(nested, KeyPurpose.RECEIVE, 0).getAddress());
+                    }
+                }
+                storage.closeAndWait();
+
+                List<String> unsaved = new ArrayList<>(PaymentCode.SEGWIT_SCRIPT_TYPES.stream().map(scriptType -> scriptType + "-" + missing).toList());
+                unsaved.add(ScriptType.P2WPKH + "-" + partial);
+                Map<String, List<String>> savedRows = new HashMap<>();
+                try(Connection connection = openDatabase(storage.getWalletFile(), filePassword); Statement statement = connection.createStatement()) {
+                    statement.execute("set referential_integrity false");
+                    for(String unsavedName : unsaved) {
+                        savedRows.put(unsavedName, getWalletRows(connection, "wallet_" + unsavedName));
+                        Assertions.assertEquals(1, statement.executeUpdate("delete from \"wallet_" + unsavedName + "\".\"wallet\""));
+                    }
+                }
+
+                AccountsSkippedListener listener = new AccountsSkippedListener();
+                try {
+                    //Opened twice, as the wallets are to be in the file from the first
+                    for(int i = 0; i < 2; i++) {
+                        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+                        try {
+                            WalletAndKey walletAndKey = password == null ? loaded.loadUnencryptedWallet() : loaded.loadEncryptedWallet(password);
+                            Wallet loadedWallet = walletAndKey.getWallet();
+                            loaded.restorePublicKeysFromSeed(loadedWallet, walletAndKey.getKey());
+                            Assertions.assertEquals(getChildNames(wallet), getChildNames(loadedWallet));
+                            for(Map.Entry<String, Address> entry : addresses.entrySet()) {
+                                Wallet nested = loadedWallet.getChildWallet(entry.getKey());
+                                Assertions.assertTrue(nested.isNested());
+                                nested.checkWallet();
+                                Assertions.assertEquals(entry.getValue(), new WalletNode(nested, KeyPurpose.RECEIVE, 0).getAddress());
+                                Assertions.assertEquals(wallet.getChildWallet(entry.getKey()).getLabel(), nested.getLabel());
+                            }
+                        } finally {
+                            loaded.closeAndWait();
+                        }
+
+                        try(Connection connection = openDatabase(storage.getWalletFile(), filePassword)) {
+                            for(String unsavedName : unsaved) {
+                                Assertions.assertEquals(savedRows.get(unsavedName), getWalletRows(connection, "wallet_" + unsavedName));
+                            }
+                        }
+                    }
+                    Assertions.assertEquals(List.of(), listener.skipped);
+                } finally {
+                    listener.close();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void contactIsLoadedWithEachOfItsNestedWallets() throws Exception {
+        for(ScriptType masterScriptType : PaymentCode.SEGWIT_SCRIPT_TYPES) {
+            Storage storage = createUnencryptedWallet("Savings" + masterScriptType);
+            Wallet wallet = createSeedWallet("Savings" + masterScriptType, masterScriptType);
+            storage.saveWallet(wallet);
+            storage.saveWallet(wallet.addChildWallet(createPaymentCode(1), ScriptType.P2PKH, "contact P2PKH"));
+            storage.closeAndWait();
+
+            Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+            try {
+                //A contact that cannot receive to segwit addresses has only one nested wallet in a legacy wallet, and is not to be paid at others
+                List<ScriptType> expected = masterScriptType == ScriptType.P2PKH ? List.of(ScriptType.P2PKH) : PaymentCode.SEGWIT_SCRIPT_TYPES;
+                Wallet loadedWallet = loaded.loadUnencryptedWallet().getWallet();
+                Assertions.assertEquals(expected.stream().map(scriptType -> "contact " + scriptType.getName()).collect(Collectors.toSet()),
+                        loadedWallet.getChildWallets().stream().map(Wallet::getLabel).collect(Collectors.toSet()));
+                Assertions.assertEquals(expected.size(), loadedWallet.getChildWallets().size());
+            } finally {
+                loaded.closeAndWait();
+            }
+        }
+    }
+
+    @Test
+    public void contactOfLegacyWalletIsRestoredWithEachOfItsNestedWallets() throws Exception {
+        boolean usePayNym = Config.get().isUsePayNym();
+        try {
+            for(boolean payNym : new boolean[] {false, true}) {
+                Config.get().setUsePayNym(payNym);
+                //The nested wallets of a contact are saved in turn, so those after the one that was not completely saved are not in the file
+                for(int saved = 1; saved <= 3; saved++) {
+                    String name = "Savings" + payNym + saved;
+                    Storage storage = createUnencryptedWallet(name);
+                    Wallet wallet = createSeedWallet(name, ScriptType.P2PKH);
+                    storage.saveWallet(wallet);
+                    PaymentCode paymentCode = createPaymentCode(1);
+                    for(ScriptType scriptType : PaymentCode.SEGWIT_SCRIPT_TYPES.subList(0, saved)) {
+                        storage.saveWallet(wallet.addChildWallet(paymentCode, scriptType, "contact " + scriptType.getName()));
+                    }
+                    storage.closeAndWait();
+
+                    try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement()) {
+                        statement.execute("set referential_integrity false");
+                        String unsavedName = PaymentCode.SEGWIT_SCRIPT_TYPES.get(saved - 1) + "-" + paymentCode;
+                        Assertions.assertEquals(1, statement.executeUpdate("delete from \"wallet_" + unsavedName + "\".\"wallet\""));
+                    }
+
+                    //With PayNym used, a contact may have been linked with a legacy wallet only
+                    List<ScriptType> expected = saved == 1 && payNym ? List.of(ScriptType.P2PKH) : PaymentCode.SEGWIT_SCRIPT_TYPES;
+                    Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+                    try {
+                        Assertions.assertEquals(expected.stream().map(scriptType -> scriptType + "-" + paymentCode).collect(Collectors.toSet()),
+                                getChildNames(loaded.loadUnencryptedWallet().getWallet()), name);
+                    } finally {
+                        loaded.closeAndWait();
+                    }
+                }
+            }
+        } finally {
+            Config.get().setUsePayNym(usePayNym);
+        }
+    }
+
+    @Test
+    public void accountWithoutSomeOfItsTablesIsSkippedAndCanBeSavedAgain() throws Exception {
+        //Saving an account again first removes its tables one at a time, in this order until the wallet table is removed
+        List<String> removedTables = List.of("walletTable", "externalOutputLabel", "detachedLabel");
+        for(int i = 1; i <= removedTables.size(); i++) {
+            Storage storage = createUnencryptedWallet("Savings" + i);
+            Wallet wallet = createSeedWallet("Savings" + i);
+            storage.saveWallet(wallet);
+            storage.saveWallet(wallet.addChildWallet(StandardAccount.ACCOUNT_1));
+            storage.saveWallet(wallet.addChildWallet(StandardAccount.ACCOUNT_2));
+            storage.closeAndWait();
+
+            try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement()) {
+                for(String table : removedTables.subList(0, i)) {
+                    statement.execute("drop table \"wallet_Account #1\".\"" + table + "\" cascade");
+                }
+            }
+
+            AccountsSkippedListener listener = new AccountsSkippedListener();
+            Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+            try {
+                Wallet loadedWallet = loaded.loadUnencryptedWallet().getWallet();
+                loaded.restorePublicKeysFromSeed(loadedWallet, null);
+                Assertions.assertEquals(Set.of("Account #2"), getChildNames(loadedWallet));
+                Assertions.assertEquals(List.of(List.of("Account #1")), listener.skipped);
+                loaded.saveWallet(loadedWallet.addChildWallet(StandardAccount.ACCOUNT_1));
+            } finally {
+                loaded.closeAndWait();
+                listener.close();
+            }
+
+            Storage reloaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+            try {
+                Assertions.assertEquals(Set.of("Account #1", "Account #2"), getChildNames(reloaded.loadUnencryptedWallet().getWallet()));
+            } finally {
+                reloaded.closeAndWait();
+            }
+        }
+    }
+
+    @Test
+    public void accountFromAnOlderVersionIsMigrated() throws Exception {
+        Storage storage = createUnencryptedWallet("Savings");
+        Wallet wallet = createWallet("Savings");
+        storage.saveWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        account.getKeystores().getFirst().setKeyDerivation(new KeyDerivation("60bcd3a7", "m/84'/0'/4'"));
+        account.getKeystores().getFirst().setExtendedPublicKey(ExtendedKey.fromDescriptor(TEST_XPUB));
+        storage.saveWallet(account);
+        storage.closeAndWait();
+
+        //As the first version to write wallet databases left it, before the wallet table had several of the columns now read
+        String schema = "wallet_" + account.getName();
+        try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement()) {
+            statement.execute("alter schema \"" + schema + "\" rename to current_account");
+            Flyway.configure().dataSource(getUrl(storage.getWalletFile()), "sa", "")
+                    .locations("classpath:" + DbPersistence.MIGRATION_RESOURCES_DIR).schemas(schema).target("1").load().migrate();
+            for(String table : List.of("policy", "wallet", "keystore")) {
+                List<String> columns = new ArrayList<>();
+                try(ResultSet resultSet = statement.executeQuery("select COLUMN_NAME from INFORMATION_SCHEMA.COLUMNS " +
+                        "where TABLE_SCHEMA = '" + schema + "' and TABLE_NAME = '" + table + "'")) {
+                    while(resultSet.next()) {
+                        columns.add("\"" + resultSet.getString(1) + "\"");
+                    }
+                }
+                String names = String.join(", ", columns);
+                Assertions.assertEquals(1, statement.executeUpdate("insert into \"" + schema + "\".\"" + table + "\" (" + names + ") " +
+                        "select " + names + " from current_account.\"" + table + "\""));
+            }
+            statement.execute("drop schema current_account cascade");
+        }
+
+        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Wallet loadedAccount = loaded.loadUnencryptedWallet().getWallet().getChildWallet(account.getName());
+            Assertions.assertNotNull(loadedAccount);
+            loadedAccount.checkWallet();
+            Assertions.assertEquals(account.getKeystores().getFirst().getExtendedPublicKey(), loadedAccount.getKeystores().getFirst().getExtendedPublicKey());
+        } finally {
+            loaded.closeAndWait();
+        }
+
+        try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement();
+            ResultSet resultSet = statement.executeQuery("select count(*) from \"" + schema + "\".\"fiatRate\"")) {
+            Assertions.assertTrue(resultSet.next());
+        }
+    }
+
+    @Test
+    public void completeAccountFailingToMigrateIsNotSkipped() throws Exception {
+        Storage storage = createUnencryptedWallet("Savings");
+        Wallet wallet = createWallet("Savings");
+        storage.saveWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        storage.saveWallet(account);
+        storage.closeAndWait();
+
+        //A migration that ended after its statements ran and before it was recorded is run again, and fails
+        try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement()) {
+            Assertions.assertEquals(1, statement.executeUpdate("delete from \"wallet_" + account.getName() + "\".\"flyway_schema_history\" where \"version\" = '11'"));
+        }
+
+        AccountsSkippedListener listener = new AccountsSkippedListener();
+        try {
+            assertRejected(storage.getWalletFile());
+            Assertions.assertEquals(List.of(), listener.skipped);
+        } finally {
+            listener.close();
+        }
+    }
+
+    @Test
+    public void accountIsNotSavedWithSomeOfItsKeystores() throws Exception {
+        Storage storage = createUnencryptedWallet("Savings");
+        Wallet wallet = createWallet("Savings");
+        wallet.setPolicyType(PolicyType.MULTI_HD);
+        wallet.setScriptType(ScriptType.P2WSH);
+        for(int i = 2; i <= 3; i++) {
+            Keystore keystore = wallet.getKeystores().getFirst().copy();
+            keystore.setLabel("Keystore " + i);
+            wallet.getKeystores().add(keystore);
+        }
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.MULTI_HD, ScriptType.P2WSH, wallet.getKeystores(), 2));
+        storage.saveWallet(wallet);
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        account.getKeystores().forEach(keystore -> {
+            keystore.setKeyDerivation(new KeyDerivation("60bcd3a7", "m/48'/0'/1'/2'"));
+            keystore.setExtendedPublicKey(ExtendedKey.fromDescriptor(TEST_XPUB));
+        });
+
+        //The derivation path of the last keystore is too long for its column, so it fails to be written after the two that would make a valid wallet
+        account.getKeystores().getLast().setKeyDerivation(new KeyDerivation("60bcd3a7", "m/48'/0'/1'/2'" + "/0".repeat(150)));
+        Assertions.assertThrows(RuntimeException.class, () -> storage.saveWallet(account));
+        storage.closeAndWait();
+
+        AccountsSkippedListener listener = new AccountsSkippedListener();
+        Storage loaded = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertEquals(List.of(), loaded.loadUnencryptedWallet().getWallet().getChildWallets());
+            Assertions.assertEquals(List.of(List.of(account.getName())), listener.skipped);
+        } finally {
+            loaded.closeAndWait();
+            listener.close();
+        }
+
+        try(Connection connection = openDatabase(storage.getWalletFile()); Statement statement = connection.createStatement();
+            ResultSet resultSet = statement.executeQuery("select count(*) from \"wallet_" + account.getName() + "\".\"keystore\"")) {
+            Assertions.assertTrue(resultSet.next());
+            Assertions.assertEquals(0, resultSet.getInt(1));
+        }
+    }
+
+    public static class AccountsSkippedListener {
+        private final List<List<String>> skipped = new CopyOnWriteArrayList<>();
+
+        public AccountsSkippedListener() {
+            EventManager.get().register(this);
+        }
+
+        @Subscribe
+        public void walletAccountsSkipped(WalletAccountsSkippedEvent event) {
+            skipped.add(event.getAccountNames());
+        }
+
+        public void close() {
+            EventManager.get().unregister(this);
         }
     }
 
@@ -1540,12 +2009,16 @@ public class DbPersistenceTest {
     }
 
     private static Wallet createSeedWallet(String walletName) throws Exception {
+        return createSeedWallet(walletName, ScriptType.P2WPKH);
+    }
+
+    private static Wallet createSeedWallet(String walletName, ScriptType scriptType) throws Exception {
         DeterministicSeed seed = new DeterministicSeed("absent essay fox snake vast pumpkin height crouch silent bulb excuse razor", "", 0, DeterministicSeed.Type.BIP39);
         Wallet wallet = new Wallet(walletName);
         wallet.setPolicyType(PolicyType.SINGLE_HD);
-        wallet.setScriptType(ScriptType.P2WPKH);
+        wallet.setScriptType(scriptType);
         wallet.getKeystores().add(Keystore.fromSeed(seed, PolicyType.SINGLE_HD, wallet.getScriptType().getDefaultDerivation()));
-        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, ScriptType.P2WPKH, wallet.getKeystores(), null));
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, scriptType, wallet.getKeystores(), null));
 
         return wallet;
     }
@@ -1625,7 +2098,7 @@ public class DbPersistenceTest {
         try {
             Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
             Assertions.assertEquals(expected, loaded.getFiatRates());
-            Assertions.assertEquals(2, loaded.getChildWallets().size());
+            Assertions.assertEquals(4, loaded.getChildWallets().size());
             for(Wallet loadedChild : loaded.getChildWallets()) {
                 Assertions.assertSame(loaded.getFiatRates(), loadedChild.getFiatRates());
             }
@@ -1883,7 +2356,7 @@ public class DbPersistenceTest {
             Storage reopened = new Storage(PersistenceType.DB, storage.getWalletFile());
             try {
                 Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
-                Wallet loadedNested = loaded.getChildWallets().getFirst();
+                Wallet loadedNested = loaded.getChildWallet(nested.getName());
                 Assertions.assertEquals(Set.of(funding.getTxId(), notification.getTxId()), loaded.getTransactions().keySet());
                 Assertions.assertEquals(Set.of(received.getTxId(), nestedPayment.getTxId()), loadedNested.getTransactions().keySet());
                 Assertions.assertArrayEquals(received.bitcoinSerialize(), loadedNested.getTransactions().get(received.getTxId()).getTransaction().bitcoinSerialize());
