@@ -2247,8 +2247,7 @@ public class ElectrumServer {
      * against headers it also supplied establishes nothing it has not already been trusted for.
      */
     public static boolean isVerifyingTransactions() {
-        if(!Config.get().isVerifyTransactions() || Config.get().getServerType() == ServerType.BITCOIN_CORE
-                || serverCapability == null || !serverCapability.supportsMerkleProofs()) {
+        if(!isVerificationAvailable()) {
             return false;
         }
 
@@ -2258,6 +2257,31 @@ public class ElectrumServer {
 
         ChainTip announced = AppServices.getAnnouncedTip();
         return announced == null || announced.height() >= Network.get().getHeaderCheckpoints().getMaxHeight();
+    }
+
+    private static boolean isVerificationAvailable() {
+        return Config.get().isVerifyTransactions() && Config.get().getServerType() != ServerType.BITCOIN_CORE
+                && serverCapability != null && serverCapability.supportsMerkleProofs();
+    }
+
+    /**
+     * The block height to store for a silent payments wallet once a scan has covered the given height. The next scan starts from it, so where headers are
+     * verified it goes no further than the block following the last verified header, the headers sync adding that block as it is announced. A height
+     * further ahead leaves a stored height already past the verified headers as it is, since it may have been stored when they were not being verified.
+     */
+    public static int getStorableBlockHeight(int scannedHeight, Integer storedHeight) {
+        int checkpointHeight = Network.get().getHeaderCheckpoints().getMaxHeight();
+        if(scannedHeight <= checkpointHeight || !isVerificationAvailable()) {
+            return scannedHeight;
+        }
+
+        HeaderStore store = headerStore;
+        int verifiedHeight = store == null ? checkpointHeight : Math.max(checkpointHeight, store.getVerifiedHeight());
+        if(scannedHeight <= verifiedHeight + 1) {
+            return scannedHeight;
+        }
+
+        return storedHeight == null ? verifiedHeight : Math.max(storedHeight, verifiedHeight);
     }
 
     /**

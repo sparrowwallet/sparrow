@@ -3,8 +3,8 @@ package com.sparrowwallet.sparrow.event;
 import com.sparrowwallet.drongo.wallet.Wallet;
 
 /**
- * This event is posted if the wallet's stored block height has changed.
- *
+ * This event is posted if the current block height has changed for a wallet, and carries the block height the wallet has stored.
+ * That is the current block height, except where a silent payments wallet has yet to verify the block headers to it.
  */
 public class WalletBlockHeightChangedEvent extends WalletChangedEvent {
     private final Integer blockHeight;

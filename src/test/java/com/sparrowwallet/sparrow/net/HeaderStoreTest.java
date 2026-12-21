@@ -100,6 +100,28 @@ public class HeaderStoreTest {
         assertNull(reloaded.getHeader(21));
     }
 
+    /**
+     * The verified height is read without the store's monitor, so it has to be kept level with the tip by everything that moves it.
+     */
+    @Test
+    public void verifiedHeightFollowsTheTip() throws IOException {
+        List<BlockHeader> chain = mineChain(Network.REGTEST.getGenesisHeader(), 5);
+        HeaderStore store = HeaderStore.load(checkpoints());
+        assertEquals(0, store.getVerifiedHeight());
+
+        store.append(chain.getFirst());
+        assertEquals(1, store.getVerifiedHeight());
+
+        List<BlockHeader> run = new ArrayList<>(chain.subList(1, 4));
+        run.add(chain.getFirst());
+        assertThrows(VerificationException.class, () -> store.append(run));
+        assertEquals(4, store.getVerifiedHeight());
+
+        store.truncate(2);
+        assertEquals(2, store.getVerifiedHeight());
+        assertEquals(2, HeaderStore.load(checkpoints()).getVerifiedHeight());
+    }
+
     @Test
     public void refusesAHeaderThatDoesNotExtendTheChain() throws IOException {
         List<BlockHeader> chain = mineChain(Network.REGTEST.getGenesisHeader(), 5);

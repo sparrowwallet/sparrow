@@ -441,6 +441,7 @@ public class AppServices {
         //The service is started by the tip it is told about, so a successful run has nothing left to do until the next one
         headerSyncService.setOnSucceeded(successEvent -> {
             headerSyncService.cancel();
+            EventManager.get().post(new BlockHeadersSyncedEvent());
         });
         headerSyncService.setOnFailed(failEvent -> {
             log.warn("Failed to sync block headers, retrying in " + ElectrumServer.HeaderSyncService.RETRY_PERIOD_SECS + "s", failEvent.getSource().getException());

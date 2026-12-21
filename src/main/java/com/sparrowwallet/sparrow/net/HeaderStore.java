@@ -41,6 +41,7 @@ public class HeaderStore {
     private final int startHeight;      //the height of the record at offset zero, being the header immediately above the last pin
     private final HeaderCheckpoints checkpoints;
     private HeaderChainState chainState;    //the live state at the store tip, rebuilt from the anchor whenever the file is truncated
+    private volatile int verifiedHeight;    //the height of the store tip, readable without waiting for headers being written
 
     private HeaderStore(File file, HeaderCheckpoints checkpoints) {
         this.file = file;
@@ -126,6 +127,7 @@ public class HeaderStore {
                 throw e;
             }
         }
+        verifiedHeight = chainState.getHeight();
 
         if(rejected != null) {
             throw rejected;
@@ -190,6 +192,13 @@ public class HeaderStore {
         return chainState.getHeight();
     }
 
+    /**
+     * The height of the last verified header, as above. This does not wait for headers being written, so it can be called from the application thread.
+     */
+    public int getVerifiedHeight() {
+        return verifiedHeight;
+    }
+
     public synchronized Sha256Hash getTipHash() {
         return chainState.getHash();
     }
@@ -226,6 +235,7 @@ public class HeaderStore {
             }
 
             chainState = checkpoints.newChainState();
+            verifiedHeight = chainState.getHeight();
             return;
         }
 
@@ -246,6 +256,7 @@ public class HeaderStore {
         }
 
         chainState = state;
+        verifiedHeight = chainState.getHeight();
     }
 
     /**

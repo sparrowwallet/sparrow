@@ -1264,7 +1264,13 @@ public class DbPersistence implements Persistence {
     @Subscribe
     public void walletHistoryCleared(WalletHistoryClearedEvent event) {
         if(persistsFor(event.getWallet())) {
-            updateExecutor.execute(() -> dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables()).clearHistory = true);
+            //The next scan starts from the stored block height, so it is reset along with the history rather than once that has been fetched again
+            Integer blockHeight = event.getWallet().getStoredBlockHeight();
+            updateExecutor.execute(() -> {
+                DirtyPersistables dirtyPersistables = dirtyPersistablesMap.computeIfAbsent(event.getWallet(), key -> new DirtyPersistables());
+                dirtyPersistables.clearHistory = true;
+                dirtyPersistables.blockHeight = blockHeight;
+            });
         }
     }
 

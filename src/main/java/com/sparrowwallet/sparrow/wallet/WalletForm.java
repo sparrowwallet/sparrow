@@ -62,6 +62,7 @@ public class WalletForm {
     private boolean spScanInProgress;
     private boolean spSubscriptionHeld;
     private boolean spPendingRefresh;
+    private boolean blockHeightHeldBack;
 
     private boolean closed;
     private boolean historyLoaded;
@@ -370,12 +371,19 @@ public class WalletForm {
             currentWallet.setBirthHeight(min.getAsInt());
         }
 
-        //The stored block height is where a silent payments wallet begins its next scan, so it can only follow the chain once a scan has covered it
-        boolean scanned = wallet.getPolicyType() != PolicyType.SINGLE_SP || (spSubscriptionHeld && !spScanInProgress);
-        Integer scannedBlockHeight = scanned ? blockHeight : null;
-
-        if(scannedBlockHeight != null) {
-            currentWallet.setStoredBlockHeight(scannedBlockHeight);
+        //The stored block height is where a silent payments wallet begins its next scan, so it can only follow the chain once a scan has covered it.
+        //The subscription goes with the connection it was made on, and the blocks since are covered only once the next connection has scanned them
+        boolean silentPayments = wallet.getPolicyType() == PolicyType.SINGLE_SP;
+        boolean scanned = !silentPayments || (spSubscriptionHeld && !spScanInProgress && ElectrumServer.hasSilentPaymentsCache(wallet.getSilentPaymentScanAddress()));
+        Integer changedBlockHeight = null;
+        if(scanned && blockHeight != null) {
+            int storableBlockHeight = silentPayments ? ElectrumServer.getStorableBlockHeight(blockHeight, currentWallet.getStoredBlockHeight()) : blockHeight;
+            //Confirmations are counted to the current block height, so a change in it is notified even where the stored height does not follow
+            if(blockHeightHeldBack || !blockHeight.equals(previousWallet.getStoredBlockHeight())) {
+                changedBlockHeight = storableBlockHeight;
+            }
+            blockHeightHeldBack = storableBlockHeight != blockHeight;
+            currentWallet.setStoredBlockHeight(storableBlockHeight);
         }
 
         //The fiat rate at the time a transaction was made is the current rate when it is first seen, which the exchange source is not asked for later
@@ -395,10 +403,10 @@ public class WalletForm {
             Platform.runLater(() -> EventManager.get().post(new WalletFiatRatesChangedEvent(currentWallet, changedRates)));
         }
 
-        return notifyIfChanged(scannedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);
+        return notifyIfChanged(changedBlockHeight, currentWallet, previousWallet, nestedHistoryChangedNodes);
     }
 
-    private List<WalletNode> notifyIfChanged(Integer blockHeight, Wallet currentWallet, Wallet previousWallet, List<WalletNode> nestedHistoryChangedNodes) {
+    private List<WalletNode> notifyIfChanged(Integer changedBlockHeight, Wallet currentWallet, Wallet previousWallet, List<WalletNode> nestedHistoryChangedNodes) {
         List<WalletNode> historyChangedNodes = new ArrayList<>();
         historyChangedNodes.addAll(getHistoryChangedNodes(previousWallet.getNode(KeyPurpose.RECEIVE).getChildren(), currentWallet.getNode(KeyPurpose.RECEIVE).getChildren()));
         historyChangedNodes.addAll(getHistoryChangedNodes(previousWallet.getNode(KeyPurpose.CHANGE).getChildren(), currentWallet.getNode(KeyPurpose.CHANGE).getChildren()));
@@ -412,8 +420,8 @@ public class WalletForm {
             }
         }
 
-        if(blockHeight != null && !blockHeight.equals(previousWallet.getStoredBlockHeight())) {
-            Platform.runLater(() -> EventManager.get().post(new WalletBlockHeightChangedEvent(currentWallet, blockHeight)));
+        if(changedBlockHeight != null) {
+            Platform.runLater(() -> EventManager.get().post(new WalletBlockHeightChangedEvent(currentWallet, changedBlockHeight)));
             changed = true;
         }
 
@@ -693,6 +701,14 @@ public class WalletForm {
         //Check if wallet is valid to avoid saving wallets in initial setup
         if(wallet.isValid()) {
             updateWallet(event.getHeight(), wallet, wallet.copy(), Collections.emptyList());
+        }
+    }
+
+    @Subscribe
+    public void blockHeadersSynced(BlockHeadersSyncedEvent event) {
+        //A scan can finish, or a block arrive, before the headers have been verified to the height reached
+        if(blockHeightHeldBack && wallet.isValid()) {
+            updateWallet(AppServices.getCurrentBlockHeight(), wallet, wallet.copy(), Collections.emptyList());
         }
     }
 

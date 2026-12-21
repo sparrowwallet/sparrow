@@ -1372,6 +1372,53 @@ public class DbPersistenceTest {
         Assertions.assertEquals(Map.of(kept, "Kept", changed, "After"), loadExternalOutputLabels(storage.getWalletFile()));
     }
 
+    /**
+     * A wallet can be closed after its history has been cleared and before it has been fetched again. It must not then reopen with a stored height that
+     * says the history it no longer has was already fetched.
+     */
+    @Test
+    public void clearingTheHistoryResetsTheStoredBlockHeight() throws Exception {
+        DbPersistence persistence = (DbPersistence)PersistenceType.DB.getInstance();
+        Storage storage = new Storage(persistence, tempDir.resolve("Cleared." + PersistenceType.DB.getExtension()).toFile());
+        storage.setKeyDeriver(new Argon2KeyDeriver());
+        storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        Wallet wallet = createWallet("Cleared");
+        wallet.setBirthHeight(900000);
+        wallet.setStoredBlockHeight(980000);
+        storage.saveWallet(wallet);
+
+        //A block arriving just before is not what is stored
+        persistence.walletBlockHeightChanged(new WalletBlockHeightChangedEvent(wallet, 980001));
+        wallet.clearHistory();
+        int scanStart = wallet.getNeededScanStart();
+        persistence.walletHistoryCleared(new WalletHistoryClearedEvent(wallet, wallet.copy(), storage.getWalletId(wallet)));
+        persistence.updateWallet(storage, wallet);
+        storage.closeAndWait();
+
+        DbPersistence reopenedPersistence = (DbPersistence)PersistenceType.DB.getInstance();
+        Storage reopened = new Storage(reopenedPersistence, storage.getWalletFile());
+        try {
+            Wallet loaded = reopened.loadUnencryptedWallet().getWallet();
+            Assertions.assertEquals(0, loaded.getStoredBlockHeight());
+            Assertions.assertEquals(scanStart, loaded.getNeededScanStart());
+
+            //The height reached once the history has been fetched again is stored as before, including where both are saved at once
+            loaded.clearHistory();
+            reopenedPersistence.walletHistoryCleared(new WalletHistoryClearedEvent(loaded, loaded.copy(), reopened.getWalletId(loaded)));
+            reopenedPersistence.walletBlockHeightChanged(new WalletBlockHeightChangedEvent(loaded, 980002));
+            reopenedPersistence.updateWallet(reopened, loaded);
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        Storage refreshed = new Storage(PersistenceType.DB, storage.getWalletFile());
+        try {
+            Assertions.assertEquals(980002, refreshed.loadUnencryptedWallet().getWallet().getStoredBlockHeight());
+        } finally {
+            refreshed.closeAndWait();
+        }
+    }
+
     @Test
     public void externalOutputLabelChangesOfAnAccountAreWrittenToItsOwnSchema() throws Exception {
         Persistence persistence = PersistenceType.DB.getInstance();
