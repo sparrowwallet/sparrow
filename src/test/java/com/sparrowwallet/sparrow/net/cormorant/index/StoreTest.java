@@ -102,6 +102,26 @@ public class StoreTest {
         assertEquals(List.of(840000), store.getHistory(scriptHash).stream().map(txEntry -> txEntry.height).toList());
     }
 
+    /**
+     * Core reports fees in BTC, and many whole satoshi amounts have no exact binary representation. An absent fee is left unknown rather than served as zero.
+     */
+    @Test
+    public void testUnconfirmedFeeIsServedInWholeSatoshis() throws InvalidAddressException {
+        Store store = new Store();
+        Address address = Address.fromString("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        String scriptHash = Store.getScriptHash(address);
+        store.addAddressTransaction(address, new ListTransaction(address.toString(), List.of(), Category.receive, 1.0, 0, 0.0, 0, null, 0, 0, 0, FIRST_TXID, 0, 0, List.of(), List.of()));
+        assertNull(store.getHistory(scriptHash).iterator().next().fee);
+
+        store.getMempoolEntries().put(FIRST_TXID, new MempoolEntry(105, null, 105, new FeesMempoolEntry(0.00000105, 0.00000105)));
+        store.updateMempoolTransactions();
+        assertEquals(105L, store.getHistory(scriptHash).iterator().next().fee);
+
+        store.getMempoolEntries().put(FIRST_TXID, new MempoolEntry(105, null, 105, new FeesMempoolEntry(0.00001, 0.00001)));
+        store.updateMempoolTransactions();
+        assertEquals(1000L, store.getHistory(scriptHash).iterator().next().fee);
+    }
+
     private ListTransaction transaction(Address address, String txid, int blockIndex) {
         return new ListTransaction(address.toString(), List.of(), Category.receive, 1.0, 0, 0.0, 1, "0000000000000000000000000000000000000000000000000000000000000003",
                 blockIndex, 0, 840000, txid, 0, 0, List.of(), List.of());
