@@ -15,13 +15,14 @@ import java.util.Locale;
 import java.util.Optional;
 
 public class TerminalInteractionServices implements InteractionServices {
-    private final Object alertShowing = new Object();
     private final Object passphraseShowing = new Object();
 
     @Override
     @SuppressWarnings("unchecked")
     public Optional<ButtonType> showAlert(String title, String content, Alert.AlertType alertType, Node graphic, ButtonType... buttons) {
         if(Platform.isFxApplicationThread()) {
+            //Another alert may be raised before this one is answered, and each needs an event loop of its own to return the answer it was given
+            Object alertShowing = new Object();
             SparrowTerminal.get().getGuiThread().invokeLater(() -> {
                 Optional<ButtonType> optButtonType = showMessageDialog(title, content, buttons);
                 Platform.runLater(() -> Platform.exitNestedEventLoop(alertShowing, optButtonType));
