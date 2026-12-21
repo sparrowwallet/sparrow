@@ -3,9 +3,14 @@ package com.sparrowwallet.sparrow.io;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.ScriptType;
+import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 public class Bip129Test extends IoTest {
     @Test
@@ -166,5 +171,26 @@ public class Bip129Test extends IoTest {
     public void importWalletAddressMismatch() {
         Bip129 bip129 = new Bip129();
         Assertions.assertThrows(ImportException.class, () -> bip129.importWallet(getInputStream("bsms/multisig-address-mismatch.bsms"), null));
+    }
+
+    @Test
+    public void importKeystore() throws ImportException {
+        String key = "[73c5da0a/48h/0h/0h/2h]xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
+        Keystore keystore = importKeystore(key);
+        Assertions.assertEquals("Cosigner", keystore.getLabel());
+        Assertions.assertEquals("73c5da0a", keystore.getKeyDerivation().getMasterFingerprint());
+        Assertions.assertEquals("m/48'/0'/0'/2'", keystore.getKeyDerivation().getDerivationPath());
+        Assertions.assertTrue(key.endsWith(keystore.getExtendedPublicKey().toString()));
+
+        String otherKey = "[3f635a63/48h/0h/0h/2h]xpub6FMGmJccz6dqLo9TMmXYPpZ7HUDm71RHHSTXqTUgkyP9TZmF2uexoB7qttEBtHaotopPwfAVfKfwmdEjCGabVpND1m7ix2AW2LxPuNfLZhi";
+        for(String descriptor : List.of("wsh(sortedmulti(2," + key + "," + otherKey + "))", "sortedmulti(2," + key + "," + otherKey + ")")) {
+            ImportException e = Assertions.assertThrows(ImportException.class, () -> importKeystore(descriptor));
+            Assertions.assertTrue(e.getCause().getMessage().contains("2 keys"), e.getCause().getMessage());
+        }
+    }
+
+    private Keystore importKeystore(String key) throws ImportException {
+        String keyRecord = "BSMS 1.0\n00\n" + key + "\nCosigner";
+        return new Bip129().getKeystore(PolicyType.MULTI_HD, ScriptType.P2WSH, new ByteArrayInputStream(keyRecord.getBytes(StandardCharsets.UTF_8)), null);
     }
 }

@@ -175,6 +175,10 @@ public class Bip129 implements KeystoreFileExport, KeystoreFileImport, WalletExp
 
     private Keystore getKeystore(String header, String token, String descriptor, String label, String signature) throws ImportException {
         OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor("sh(" + descriptor + ")");
+        if(outputDescriptor.isMultisig()) {
+            throw new ImportException("This BSMS key record contains " + outputDescriptor.getExtendedPublicKeys().size() + " keys, but should contain one");
+        }
+
         outputDescriptor.verifyStandardChildDerivations();
         Wallet wallet = outputDescriptor.toWallet();
         Keystore keystore = wallet.getKeystores().get(0);

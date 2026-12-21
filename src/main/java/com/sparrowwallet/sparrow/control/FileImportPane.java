@@ -207,6 +207,10 @@ public abstract class FileImportPane extends TitledDescriptionPane {
         if(wallets != null) {
             for(Wallet wallet : wallets) {
                 if(scriptType.equals(wallet.getScriptType()) && !wallet.getKeystores().isEmpty()) {
+                    if(wallet.getKeystores().size() > 1) {
+                        throw new ImportException("The QR code contains a multisig wallet with " + wallet.getKeystores().size() + " keys. Scan a QR code containing a single key.");
+                    }
+
                     Keystore keystore = wallet.getKeystores().get(0);
                     if(Keystore.DEFAULT_LABEL.equals(keystore.getLabel())) {
                         keystore.setLabel(importer.getName().replace(" Multisig", ""));

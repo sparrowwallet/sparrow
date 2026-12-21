@@ -660,14 +660,7 @@ public class KeystoreController extends WalletFormController implements Initiali
                     label.setText(result.extendedKeyName);
                 }
             } else if(result.outputDescriptor != null && !result.outputDescriptor.getExtendedPublicKeys().isEmpty()) {
-                ExtendedKey extendedKey = result.outputDescriptor.getExtendedPublicKeys().iterator().next();
-                KeyDerivation keyDerivation = result.outputDescriptor.getKeyDerivation(extendedKey);
-                fingerprint.setText(keyDerivation.getMasterFingerprint());
-                derivation.setText(keyDerivation.getDerivationPath());
-                xpub.setText(extendedKey.toString());
-                if(result.outputDescriptor.getExtendedPublicKeyLabel(extendedKey) != null) {
-                    label.setText(result.outputDescriptor.getExtendedPublicKeyLabel(extendedKey));
-                }
+                setScannedKeystore(result.outputDescriptor);
             } else if(result.wallets != null) {
                 for(Wallet wallet : result.wallets) {
                     if(getWalletForm().getWallet().getScriptType().equals(wallet.getScriptType()) && !wallet.getKeystores().isEmpty()) {
@@ -707,17 +700,15 @@ public class KeystoreController extends WalletFormController implements Initiali
                     result.seed.clear();
                 }
             } else if(result.payload != null) {
+                OutputDescriptor outputDescriptor;
                 try {
-                    OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor("sh(" + result.payload + ")");
-                    outputDescriptor.verifyStandardChildDerivations();
-                    Wallet wallet = outputDescriptor.toWallet();
-                    Keystore keystore = wallet.getKeystores().get(0);
-                    fingerprint.setText(keystore.getKeyDerivation().getMasterFingerprint());
-                    derivation.setText(keystore.getKeyDerivation().getDerivationPath());
-                    xpub.setText(keystore.getExtendedPublicKey().toString());
+                    outputDescriptor = getScannedDescriptor(result.payload, getWalletForm().getWallet().getScriptType());
                 } catch(Exception e) {
                     AppServices.showErrorDialog("Invalid QR Code", "QR Code did not contain a valid " + Network.get().getXpubHeader().getDisplayName());
+                    return;
                 }
+
+                setScannedKeystore(outputDescriptor);
             } else if(result.exception != null) {
                 log.error("Error scanning QR", result.exception);
                 AppServices.showErrorDialog("Error scanning QR", result.exception.getMessage());
@@ -725,6 +716,52 @@ public class KeystoreController extends WalletFormController implements Initiali
                 AppServices.showErrorDialog("Invalid QR Code", "QR Code did not contain a valid " + Network.get().getXpubHeader().getDisplayName());
             }
         }
+    }
+
+    private void setScannedKeystore(OutputDescriptor outputDescriptor) {
+        try {
+            Keystore scannedKeystore = getScannedKeystore(outputDescriptor, getWalletForm().getWallet());
+            if(scannedKeystore.getKeyDerivation() != null && scannedKeystore.getKeyDerivation().getMasterFingerprint() != null) {
+                fingerprint.setText(scannedKeystore.getKeyDerivation().getMasterFingerprint());
+                derivation.setText(scannedKeystore.getKeyDerivation().getDerivationPath());
+            }
+            xpub.setText(scannedKeystore.getExtendedPublicKey().toString());
+            String scannedLabel = outputDescriptor.getExtendedPublicKeyLabel(scannedKeystore.getExtendedPublicKey());
+            if(scannedLabel != null) {
+                label.setText(scannedLabel);
+            }
+        } catch(Exception e) {
+            AppServices.showErrorDialog("Invalid QR Code", e.getMessage());
+        }
+    }
+
+    /**
+     * The descriptor in scanned text, which may also be a key with its origin only. Such a key has no script type of its own, and is given that of the wallet.
+     */
+    static OutputDescriptor getScannedDescriptor(String text, ScriptType walletScriptType) {
+        String descriptor = text.trim();
+        if(ScriptType.fromDescriptor(descriptor) == null) {
+            descriptor = walletScriptType.getDescriptor() + descriptor + walletScriptType.getCloseDescriptor();
+        }
+
+        return OutputDescriptor.getOutputDescriptor(descriptor);
+    }
+
+    static Keystore getScannedKeystore(OutputDescriptor outputDescriptor, Wallet wallet) {
+        if(outputDescriptor.isMultisig()) {
+            throw new IllegalArgumentException("The QR code contains a multisig wallet with " + outputDescriptor.getExtendedPublicKeys().size() + " keys. " +
+                    "Scan a QR code containing a single key.");
+        }
+
+        outputDescriptor.verifyStandardChildDerivations();
+
+        //A signer may export the key of a multisig cosigner in a singlesig descriptor
+        if(wallet.getPolicyType() == PolicyType.SINGLE_HD && outputDescriptor.getScriptType() != wallet.getScriptType()) {
+            throw new IllegalArgumentException("The QR code contains a key for the " + outputDescriptor.getScriptType().getDescription() + " script type, but this wallet uses " +
+                    wallet.getScriptType().getDescription() + ".");
+        }
+
+        return outputDescriptor.toWallet().getKeystores().getFirst();
     }
 
     public void displayXpubQR(ActionEvent event) {
