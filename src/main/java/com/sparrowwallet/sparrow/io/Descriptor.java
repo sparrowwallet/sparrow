@@ -1,5 +1,6 @@
 package com.sparrowwallet.sparrow.io;
 
+import com.sparrowwallet.drongo.IOUtils;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.OutputDescriptor;
@@ -107,44 +108,72 @@ public class Descriptor implements WalletImport, WalletExport {
     @Override
     public Wallet importWallet(InputStream inputStream, String password) throws ImportException {
         try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            inputStream.transferTo(baos);
-            InputStream firstClone = new ByteArrayInputStream(baos.toByteArray());
-            InputStream secondClone = new ByteArrayInputStream(baos.toByteArray());
+            byte[] bytes = inputStream.readAllBytes();
+            OutputDescriptor descriptor = PdfUtils.isPdf(bytes) ? PdfUtils.getOutputDescriptor(new ByteArrayInputStream(bytes)) :
+                    getOutputDescriptor(new String(bytes, StandardCharsets.UTF_8));
+            descriptor.verifyStandardChildDerivations();
 
-            try {
-                OutputDescriptor pdfDescriptor = PdfUtils.getOutputDescriptor(firstClone);
-                pdfDescriptor.verifyStandardChildDerivations();
-                return checkWallet(ensureKeyDerivations(pdfDescriptor.toWallet()));
-            } catch(Exception e) {
-                //ignore
-            }
-
-            List<String> paragraphs = getParagraphs(secondClone);
-            for(String paragraph : paragraphs) {
-                OutputDescriptor descriptor = OutputDescriptor.getOutputDescriptor(paragraph);
-                descriptor.verifyStandardChildDerivations();
-                return checkWallet(ensureKeyDerivations(descriptor.toWallet()));
-            }
-
-            throw new ImportException("Could not find an output descriptor in the file");
+            return checkWallet(ensureKeyDerivations(descriptor.toWallet()));
         } catch(Exception e) {
             throw new ImportException("Error importing output descriptor", e);
         }
     }
 
-    private static List<String> getParagraphs(InputStream inputStream) {
+    private static OutputDescriptor getOutputDescriptor(String text) throws ImportException {
+        List<String> paragraphs = getParagraphs(text);
+        if(paragraphs.size() == 1) {
+            return OutputDescriptor.getOutputDescriptor(paragraphs.getFirst());
+        }
+
+        List<OutputDescriptor> descriptors = new ArrayList<>();
+        for(String paragraph : paragraphs) {
+            if(OutputDescriptor.isDescriptor(paragraph)) {
+                descriptors.add(OutputDescriptor.getOutputDescriptor(paragraph));
+            } else if(descriptors.isEmpty() || OutputDescriptor.containsExtendedKey(paragraph)) {
+                throw new ImportException("This file contains text that is not part of an output descriptor. Start any line that is a note with #.");
+            }
+        }
+
+        return getOnlyWalletDescriptor(descriptors);
+    }
+
+    /**
+     * The first of the descriptors, which must all be for the same wallet. A file may provide separate descriptors for the receive and change chains.
+     */
+    static OutputDescriptor getOnlyWalletDescriptor(List<OutputDescriptor> descriptors) throws ImportException {
+        if(descriptors.isEmpty()) {
+            throw new ImportException("Could not find an output descriptor in the file");
+        }
+
+        OutputDescriptor first = descriptors.getFirst();
+        for(OutputDescriptor descriptor : descriptors) {
+            descriptor.verifyStandardChildDerivations();
+            if(!first.describesSameWallet(descriptor)) {
+                throw new ImportException("This file contains output descriptors for different wallets");
+            }
+        }
+
+        return first;
+    }
+
+    private static List<String> getParagraphs(String fileText) throws ImportException {
         List<StringBuilder> paragraphs = new ArrayList<>();
         long unclosed = 0;
 
-        BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
-        for(String line : reader.lines().map(String::trim).toArray(String[]::new)) {
+        for(String line : IOUtils.getLines(fileText).stream().map(String::trim).toList()) {
             if(!line.isEmpty() && !line.startsWith("#")) {
+                if(line.startsWith(Bip129.HEADER_PREFIX)) {
+                    throw new ImportException("This is a BSMS file, and must be imported as one so that its first address is checked");
+                }
+
                 String text = line;
                 if(unclosed > 0) {
                     paragraphs.getLast().append(text);
                 } else {
                     text = line.replaceFirst("^.+:", "").trim();
+                    if(OutputDescriptor.containsExtendedKey(line.substring(0, line.length() - text.length()))) {
+                        throw new ImportException("This file contains more than one output descriptor or key on the same line");
+                    }
                     paragraphs.add(new StringBuilder(text));
                     unclosed = 0;
                 }

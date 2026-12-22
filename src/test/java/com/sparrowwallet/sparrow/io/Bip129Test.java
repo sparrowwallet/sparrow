@@ -9,7 +9,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
 
 public class Bip129Test extends IoTest {
@@ -192,5 +194,49 @@ public class Bip129Test extends IoTest {
     private Keystore importKeystore(String key) throws ImportException {
         String keyRecord = "BSMS 1.0\n00\n" + key + "\nCosigner";
         return new Bip129().getKeystore(PolicyType.MULTI_HD, ScriptType.P2WSH, new ByteArrayInputStream(keyRecord.getBytes(StandardCharsets.UTF_8)), null);
+    }
+
+    @Test
+    public void importWalletAdditionalText() throws Exception {
+        String record = new String(getInputStream("bsms/multisig-6.bsms").readAllBytes(), StandardCharsets.UTF_8).stripTrailing();
+        for(String same : new String[] {record, record + "\n", record.replace("\n", "\r\n") + "\r\n\r\n", record + "\n  \n\n", "\uFEFF" + record}) {
+            Assertions.assertTrue(importRecord(same).isValid());
+        }
+        for(String text : new String[] {"Policy: 2 of 3", "\nnotes"}) {
+            ImportException e = Assertions.assertThrows(ImportException.class, () -> importRecord(record + "\n" + text));
+            Assertions.assertTrue(e.getCause().getMessage().contains("additional text"));
+        }
+        Assertions.assertThrows(ImportException.class, () -> importRecord(record.replaceFirst("\n", "\r")));
+    }
+
+    private Wallet importRecord(String record) throws ImportException {
+        return new Bip129().importWallet(new ByteArrayInputStream(record.getBytes(StandardCharsets.UTF_8)), null);
+    }
+
+    @Test
+    public void isRecord() throws Exception {
+        File file = File.createTempFile("record", ".txt");
+        try {
+            for(String text : new String[] {"BSMS 1.0\n", "\uFEFFBSMS 1.0\n", "BSMS"}) {
+                Files.writeString(file.toPath(), text);
+                Assertions.assertTrue(Bip129.isRecord(file));
+            }
+            for(String text : new String[] {"", "BSM", "# BSMS 1.0", "{\"BSMS\":1}"}) {
+                Files.writeString(file.toPath(), text);
+                Assertions.assertFalse(Bip129.isRecord(file));
+            }
+        } finally {
+            file.delete();
+        }
+    }
+
+    @Test
+    public void importKeystoreBlankLabel() throws ImportException {
+        String key = "[73c5da0a/48h/0h/0h/2h]xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
+        for(String end : new String[] {"\n", "\r\n"}) {
+            String keyRecord = "BSMS 1.0\n00\n" + key + end + end;
+            Keystore keystore = new Bip129().getKeystore(PolicyType.MULTI_HD, ScriptType.P2WSH, new ByteArrayInputStream(keyRecord.getBytes(StandardCharsets.UTF_8)), null);
+            Assertions.assertEquals("", keystore.getLabel());
+        }
     }
 }

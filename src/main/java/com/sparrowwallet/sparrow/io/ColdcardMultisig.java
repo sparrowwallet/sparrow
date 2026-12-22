@@ -1,7 +1,9 @@
 package com.sparrowwallet.sparrow.io;
 
 import com.sparrowwallet.drongo.ExtendedKey;
+import com.sparrowwallet.drongo.IOUtils;
 import com.sparrowwallet.drongo.KeyDerivation;
+import com.sparrowwallet.drongo.OutputDescriptor;
 import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
@@ -139,21 +141,17 @@ public class ColdcardMultisig implements WalletImport, KeystoreFileImport, Walle
             String text = new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
             boolean policyFound = false;
             boolean formatFound = false;
-            for(String line : text.split("\n")) {
-                if(line.endsWith("\r")) {
-                    line = line.substring(0, line.length() - 1);
-                }
-                if(line.chars().anyMatch(c -> (c < 0x20 && c != '\t') || c == 0x7f)) {
-                    throw new IllegalStateException("This file contains unexpected control characters");
-                }
-
+            for(String line : IOUtils.getLines(text)) {
                 line = line.trim();
                 int separator = line.indexOf(':');
-                if(line.isEmpty() || separator < 0) {
+                String key = separator < 0 ? "" : line.substring(0, separator);
+                if(line.isEmpty() || (line.startsWith("#") && !key.replaceFirst("\\h+$", "").equalsIgnoreCase("# derivation"))) {
                     continue;
                 }
+                if(key.matches("(?s).*\\h")) {
+                    throw new IllegalStateException("This file contains a label with a space before the colon");
+                }
 
-                String key = line.substring(0, separator).trim();
                 String value = line.substring(separator + 1).trim();
                 switch(key.toLowerCase(Locale.ROOT)) {
                     case "name":
@@ -179,6 +177,11 @@ public class ColdcardMultisig implements WalletImport, KeystoreFileImport, Walle
                         formatFound = true;
                         scriptType = ScriptType.valueOf(value.toUpperCase(Locale.ROOT).replace("P2WSH-P2SH", "P2SH_P2WSH").replace("P2SH-P2WSH", "P2SH_P2WSH"));
                         break;
+                    case "sorted":
+                        if(!value.equalsIgnoreCase("true")) {
+                            throw new IllegalStateException("This file is for a multisig wallet that does not sort its keys, which is not supported");
+                        }
+                        break;
                     default:
                         if(key.length() == 8 && Utils.isHex(key)) {
                             Keystore keystore = new Keystore("Coldcard");
@@ -188,6 +191,8 @@ public class ColdcardMultisig implements WalletImport, KeystoreFileImport, Walle
                             keystore.setExtendedPublicKey(getExtendedPublicKey(value));
                             wallet.makeLabelsUnique(keystore);
                             wallet.getKeystores().add(keystore);
+                        } else if(OutputDescriptor.containsExtendedKey(line)) {
+                            throw new IllegalStateException("This file contains a key that is not labelled with a master fingerprint");
                         }
                 }
             }

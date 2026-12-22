@@ -1,6 +1,7 @@
 package com.sparrowwallet.sparrow.io;
 
 import com.google.common.io.CharStreams;
+import com.sparrowwallet.drongo.IOUtils;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.OutputDescriptor;
@@ -31,6 +32,7 @@ import java.util.List;
 public class Bip129 implements KeystoreFileExport, KeystoreFileImport, WalletExport, WalletImport {
     private static final Logger log = LoggerFactory.getLogger(Bip129.class);
 
+    static final String HEADER_PREFIX = "BSMS";
     private static final String NO_PATH_RESTRICTIONS = "No path restrictions";
 
     @Override
@@ -113,6 +115,7 @@ public class Bip129 implements KeystoreFileExport, KeystoreFileImport, WalletExp
                 reader = decryptImport(password, reader);
             }
 
+            reader = getLineReader(reader);
             String header = reader.readLine();
             String token = reader.readLine();
             String descriptor = reader.readLine();
@@ -126,6 +129,23 @@ public class Bip129 implements KeystoreFileExport, KeystoreFileImport, WalletExp
             throw new ImportException("Error importing BSMS: Invalid mnemonic checksum", e);
         } catch(Exception e) {
             throw new ImportException("Error importing BSMS", e);
+        }
+    }
+
+    private BufferedReader getLineReader(BufferedReader reader) throws IOException {
+        return new BufferedReader(new StringReader(String.join("\n", IOUtils.getLines(CharStreams.toString(reader))) + "\n"));
+    }
+
+    /**
+     * Whether the file is an unencrypted BSMS record
+     */
+    public static boolean isRecord(File file) {
+        try(BufferedReader reader = new BufferedReader(new FileReader(file, StandardCharsets.UTF_8))) {
+            char[] start = new char[HEADER_PREFIX.length() + 1];
+            int length = reader.read(start);
+            return length > 0 && new String(start, 0, length).replace("\uFEFF", "").startsWith(HEADER_PREFIX);
+        } catch(IOException e) {
+            return false;
         }
     }
 
@@ -254,14 +274,18 @@ public class Bip129 implements KeystoreFileExport, KeystoreFileImport, WalletExp
                 reader = decryptImport(password, reader);
             }
 
+            reader = getLineReader(reader);
             String header = reader.readLine();
-            if(header == null || !header.startsWith("BSMS")) {
+            if(header == null || !header.startsWith(HEADER_PREFIX)) {
                 throw new ImportException("Not a BSMS file");
             }
 
             String descriptor = reader.readLine();
             String paths = reader.readLine();
             String address = reader.readLine();
+            if(reader.lines().anyMatch(line -> !line.isBlank())) {
+                throw new ImportException("This BSMS file contains additional text after the first address");
+            }
 
             OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor(descriptor);
             Wallet wallet = outputDescriptor.toWallet();

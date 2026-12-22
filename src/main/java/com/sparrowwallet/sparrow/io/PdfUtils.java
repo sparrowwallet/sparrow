@@ -18,7 +18,6 @@ import com.lowagie.text.pdf.PdfWriter;
 import com.lowagie.text.pdf.parser.PdfTextExtractor;
 import com.sparrowwallet.drongo.OutputDescriptor;
 import com.sparrowwallet.drongo.Utils;
-import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.hummingbird.UR;
 import com.sparrowwallet.hummingbird.UREncoder;
 import com.sparrowwallet.sparrow.AppServices;
@@ -33,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import java.awt.*;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -92,21 +92,31 @@ public class PdfUtils {
         }
     }
 
-    private static String getDescriptorText(String text) {
+    /**
+     * The index after the end of the descriptor at the start of the text, or -1 if it has not been closed
+     */
+    private static int getDescriptorEnd(String text) {
         int depth = 0;
         for(int i = 0; i < text.length(); i++) {
             if(text.charAt(i) == '(') {
                 depth++;
             } else if(text.charAt(i) == ')' && --depth == 0) {
                 Matcher suffixMatcher = DESCRIPTOR_SUFFIX_PATTERN.matcher(text).region(i + 1, text.length());
-                return text.substring(0, suffixMatcher.lookingAt() ? suffixMatcher.end() : i + 1);
+                return suffixMatcher.lookingAt() ? suffixMatcher.end() : i + 1;
             }
         }
 
-        return text;
+        return -1;
     }
 
-    public static OutputDescriptor getOutputDescriptor(InputStream inputStream) throws IOException {
+    public static boolean isPdf(byte[] bytes) {
+        byte[] header = "%PDF-".getBytes(StandardCharsets.US_ASCII);
+        return bytes.length >= header.length && Arrays.equals(bytes, 0, header.length, header, 0, header.length);
+    }
+
+    public static OutputDescriptor getOutputDescriptor(InputStream inputStream) throws ImportException {
+        boolean hasOtherKey;
+        List<OutputDescriptor> descriptors = new ArrayList<>();
         try {
             PdfReader pdfReader = new PdfReader(inputStream);
             String allText = "";
@@ -115,25 +125,34 @@ public class PdfUtils {
                 allText += textExtractor.getTextFromPage(page) + "\n";
             }
 
-            String descriptor = null;
+            StringBuilder otherText = new StringBuilder();
+            List<StringBuilder> descriptorTexts = new ArrayList<>();
             Scanner scanner = new Scanner(allText);
             while(scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
-                if(descriptor != null) {
-                    descriptor += line;
-                } else if(ScriptType.fromDescriptor(line) != null || OutputDescriptor.isSilentPaymentDescriptor(line)) {
-                    descriptor = line;
+                if(OutputDescriptor.isDescriptor(line) && (descriptorTexts.isEmpty() || getDescriptorEnd(descriptorTexts.getLast().toString()) >= 0)) {
+                    descriptorTexts.add(new StringBuilder(line));
+                } else {
+                    (descriptorTexts.isEmpty() ? otherText : descriptorTexts.getLast()).append(line);
                 }
             }
 
-            if(descriptor != null) {
-                return OutputDescriptor.getOutputDescriptor(getDescriptorText(descriptor));
+            hasOtherKey = OutputDescriptor.containsExtendedKey(otherText.toString());
+            for(StringBuilder descriptorText : descriptorTexts) {
+                String text = descriptorText.toString();
+                int end = getDescriptorEnd(text);
+                descriptors.add(OutputDescriptor.getOutputDescriptor(end < 0 ? text : text.substring(0, end)));
+                hasOtherKey |= end >= 0 && OutputDescriptor.containsExtendedKey(text.substring(end));
             }
         } catch(Exception e) {
             throw new IllegalArgumentException("Not a valid PDF or output descriptor");
         }
 
-        throw new IllegalArgumentException("Output descriptor could not be found");
+        if(hasOtherKey) {
+            throw new ImportException("This PDF contains a key or output descriptor other than those that start on their own line");
+        }
+
+        return Descriptor.getOnlyWalletDescriptor(descriptors);
     }
 
     private static javafx.scene.image.Image getQrCode(String fragment) throws IOException, WriterException {

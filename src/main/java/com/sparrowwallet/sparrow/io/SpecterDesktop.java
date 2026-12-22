@@ -94,8 +94,15 @@ public class SpecterDesktop implements WalletImport, WalletExport {
             }
 
             if(specterWallet.descriptor != null) {
-                OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor(specterWallet.descriptor);
-                outputDescriptor.verifyStandardChildDerivations();
+                List<OutputDescriptor> descriptors = new ArrayList<>();
+                descriptors.add(OutputDescriptor.getOutputDescriptor(specterWallet.descriptor));
+                for(String field : List.of("recv_descriptor", "change_descriptor")) {
+                    if(jsonObj.get(field) != null && !jsonObj.get(field).isJsonNull()) {
+                        descriptors.add(OutputDescriptor.getOutputDescriptor(jsonObj.get(field).getAsString()));
+                    }
+                }
+
+                OutputDescriptor outputDescriptor = Descriptor.getOnlyWalletDescriptor(descriptors);
                 Wallet wallet = outputDescriptor.toWallet();
                 wallet.setName(specterWallet.label);
 

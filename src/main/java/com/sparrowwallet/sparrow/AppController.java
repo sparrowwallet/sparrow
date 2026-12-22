@@ -1347,7 +1347,8 @@ public class AppController implements Initializable {
     }
 
     private boolean attemptImportWallet(File file, SecureString password) {
-        List<WalletImport> walletImporters = List.of(new ColdcardSinglesig(), new ColdcardMultisig(),
+        boolean bsmsRecord = Bip129.isRecord(file);
+        List<WalletImport> walletImporters = bsmsRecord ? List.of(new Bip129()) : List.of(new ColdcardSinglesig(), new ColdcardMultisig(),
                 new Bip129(),
                 new Electrum(),
                 new SpecterDesktop(),
@@ -1378,7 +1379,12 @@ public class AppController implements Initializable {
                 addImportedWallet(wallet);
                 return true;
             } catch(Exception e) {
-                //ignore
+                if(bsmsRecord) {
+                    log.error("Error importing BSMS file", e);
+                    showErrorDialog("Error Opening Wallet", e.getCause() == null || e.getCause().getMessage() == null ? e.getMessage() : e.getCause().getMessage());
+                    return true;
+                }
+                //otherwise ignore, and try the next importer
             }
         }
 

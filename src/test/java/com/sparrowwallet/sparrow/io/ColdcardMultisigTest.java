@@ -188,6 +188,44 @@ public class ColdcardMultisigTest extends IoTest {
         Assertions.assertEquals(original.replaceAll("Exported from Electrum", ""), exported.replace("Coldcard Multisig setup file (created by Sparrow)\n#", ""));
     }
 
+    private static final String XPUB = "xpub6FMGmJccz6dqLo9TMmXYPpZ7HUDm71RHHSTXqTUgkyP9TZmF2uexoB7qttEBtHaotopPwfAVfKfwmdEjCGabVpND1m7ix2AW2LxPuNfLZhi";
+
+    @Test
+    public void importWalletLabels() throws Exception {
+        for(String label : new String[] {"Policy : 2 of 4", "Policy\t: 2 of 4", "Policy\u00A0: 2 of 4", "Policy: 2 of 4\nCreated : today", "Policy: 2 of 4\n0F056943 : " + XPUB,
+                "Policy: 2 of 4\n# derivation : m/48'/0'/7'/2'", "Policy: 2 of 4\n# Derivation\u00A0: m/48'/0'/7'/2'"}) {
+            ImportException e = Assertions.assertThrows(ImportException.class, () -> importEdited("Policy: 2 of 4", label), label);
+            Assertions.assertTrue(e.getCause().getMessage().contains("space before the colon"), e.getCause().getMessage());
+        }
+        for(String line : new String[] {XPUB, "Key: " + XPUB, "0F05694: " + XPUB, XPUB + " # note: x"}) {
+            ImportException e = Assertions.assertThrows(ImportException.class, () -> importEdited("Policy: 2 of 4", "Policy: 2 of 4\n" + line), line);
+            Assertions.assertTrue(e.getCause().getMessage().contains("not labelled with a master fingerprint"), e.getCause().getMessage());
+            Assertions.assertFalse(e.getCause().getMessage().contains(XPUB));
+        }
+        for(String line : new String[] {"-----", "Created: 2026-01-01", "# note : x", "# 0F056943: " + XPUB, "Sorted: True", "seed: abandon abandon about", "Kept in the safe"}) {
+            Wallet wallet = importEdited("Policy: 2 of 4", "Policy: 2 of 4\n" + line);
+            Assertions.assertEquals(2, wallet.getDefaultPolicy().getNumSignaturesRequired(), line);
+            Assertions.assertEquals(4, wallet.getKeystores().size(), line);
+        }
+        Assertions.assertEquals(4, importEdited("# Coldcard", "\uFEFF# Coldcard").getKeystores().size());
+    }
+
+    @Test
+    public void importWalletUnsorted() {
+        ImportException e = Assertions.assertThrows(ImportException.class, () -> importEdited("Policy: 2 of 4", "Policy: 2 of 4\nSorted: False"));
+        Assertions.assertTrue(e.getCause().getMessage().contains("does not sort its keys"));
+    }
+
+    @Test
+    public void importWalletCommentedDerivation() throws Exception {
+        String original = new String(ByteStreams.toByteArray(getInputStream("cc-multisig-export-multideriv.txt")), StandardCharsets.UTF_8);
+        Wallet wallet = importEdited("cc-multisig-export-multideriv.txt", "Derivation:", "# derivation:");
+        Wallet expected = new ColdcardMultisig().importWallet(new ByteArrayInputStream(original.getBytes(StandardCharsets.UTF_8)), null);
+        for(int i = 0; i < expected.getKeystores().size(); i++) {
+            Assertions.assertEquals(expected.getKeystores().get(i).getKeyDerivation(), wallet.getKeystores().get(i).getKeyDerivation());
+        }
+    }
+
     @AfterEach
     public void tearDown() throws Exception {
         Network.set(null);
