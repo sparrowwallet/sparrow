@@ -1,6 +1,7 @@
 package com.sparrowwallet.sparrow.io.keycard;
 
 import com.sparrowwallet.drongo.Drongo;
+import com.sparrowwallet.drongo.Utils;
 
 import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
@@ -54,7 +55,9 @@ public class KeycardCommandSet {
     static final byte SIGN_P1_PINLESS = 0x03;
 
     public static final byte SIGN_P2_ECDSA = 0x00;
-    public static final byte SIGN_P2_BLS12_381 = 0x01;
+    public static final byte SIGN_P2_EDDSA_ED25519 = 0x01;
+    public static final byte SIGN_P2_BLS12_381 = 0x02;
+    public static final byte SIGN_P2_BIP340_SCHNORR = 0x03;
 
     public static final byte STORE_DATA_P1_PUBLIC = 0x00;
     public static final byte STORE_DATA_P1_NDEF = 0x01;
@@ -79,8 +82,15 @@ public class KeycardCommandSet {
 
     static final byte TLV_APPLICATION_INFO_TEMPLATE = (byte) 0xA4;
 
+    /**
+     * The certificate authority which issues the identity certificates of production cards, used to authenticate the
+     * secure channel of version 4 applets.
+     */
+    public static final byte[] DEFAULT_CA_PUBLIC_KEY = Utils.hexToBytes("029ab99ee1e7a71bdf45b3f9c58c99866ff1294d2c1e304e228a86e10c3343501c");
+
     private final CardChannel apduChannel;
-    private SecureChannelSession secureChannel;
+    private final byte[] caPub;
+    private SecureChannel secureChannel;
     private ApplicationInfo info;
 
     /**
@@ -89,8 +99,19 @@ public class KeycardCommandSet {
      * @param apduChannel APDU channel
      */
     public KeycardCommandSet(CardChannel apduChannel) {
+        this(apduChannel, DEFAULT_CA_PUBLIC_KEY);
+    }
+
+    /**
+     * Creates a KeycardCommandSet using the given APDU Channel, which accepts cards certified by the given CA.
+     *
+     * @param apduChannel APDU channel
+     * @param caPub the compressed public key of the certificate authority
+     */
+    public KeycardCommandSet(CardChannel apduChannel, byte[] caPub) {
         this.apduChannel = apduChannel;
-        this.secureChannel = new SecureChannelSession();
+        this.caPub = caPub;
+        this.secureChannel = new SecureChannelV1();
     }
 
     /**
@@ -101,15 +122,6 @@ public class KeycardCommandSet {
      */
     public ApplicationInfo getApplicationInfo() {
         return info;
-    }
-
-    /**
-     * Set the SecureChannel object
-     *
-     * @param secureChannel secure channel
-     */
-    protected void setSecureChannel(SecureChannelSession secureChannel) {
-        this.secureChannel = secureChannel;
     }
 
     /**
@@ -151,13 +163,19 @@ public class KeycardCommandSet {
         APDUCommand selectApplet = new APDUCommand(0x00, 0xA4, 4, 0, Identifiers.getKeycardInstanceAID(instanceIdx));
         APDUResponse resp = apduChannel.send(selectApplet);
 
-
         if(resp.getSw() == 0x9000) {
             info = new ApplicationInfo(resp.getData());
 
             if(info.hasSecureChannelCapability()) {
-                this.secureChannel.generateSecret(info.getSecureChannelPubKey());
-                this.secureChannel.reset();
+                if(info.isSecureChannelV2()) {
+                    SecureChannelV2 channel = new SecureChannelV2(caPub);
+                    channel.setCardCertificate(info.getCertData());
+                    this.secureChannel = channel;
+                } else {
+                    SecureChannelV1 channel = new SecureChannelV1();
+                    channel.generateSecret(info.getSecureChannelPubKey());
+                    this.secureChannel = channel;
+                }
             }
         }
 
@@ -494,11 +512,45 @@ public class KeycardCommandSet {
      * @params path the path of the key to use
      */
     public APDUResponse signWithPath(byte[] hash, String path, boolean makeCurrent) throws IOException {
+        return signWithPath(hash, path, SIGN_P2_ECDSA, makeCurrent, null);
+    }
+
+    /**
+     * Sends a SIGN APDU with the given signing algorithm. A BIP340 Schnorr signature is made on the tweaked key, so the
+     * tweak to add to the derived key is sent along with the hash.
+     *
+     * @param hash        the hash to sign
+     * @param path        the path of the key to use
+     * @param algo        the signing algorithm, one of the SIGN_P2 constants
+     * @param makeCurrent true if the key used to sign should become the current key, false otherwise
+     * @param tweak       the 32 byte tweak of a Schnorr signature, or null for an untweaked signature
+     * @return the raw card response
+     * @throws IOException communication error
+     */
+    public APDUResponse signWithPath(byte[] hash, String path, int algo, boolean makeCurrent, byte[] tweak) throws IOException {
         KeyPath keyPath = new KeyPath(path);
         byte[] pathData = keyPath.getData();
-        byte[] data = Arrays.copyOf(hash, hash.length + pathData.length);
-        System.arraycopy(pathData, 0, data, hash.length, pathData.length);
-        return sign(data, keyPath.getSource() | (makeCurrent ? SIGN_P1_DERIVE_AND_MAKE_CURRENT : SIGN_P1_DERIVE));
+        byte[] data;
+
+        if(algo == SIGN_P2_BIP340_SCHNORR) {
+            if(tweak != null && tweak.length != 32) {
+                throw new IllegalArgumentException("A schnorr tweak must be exactly 32 bytes");
+            }
+
+            data = new byte[hash.length + 32 + pathData.length];
+            System.arraycopy(hash, 0, data, 0, hash.length);
+
+            if(tweak != null) {
+                System.arraycopy(tweak, 0, data, hash.length, tweak.length);
+            }
+
+            System.arraycopy(pathData, 0, data, hash.length + 32, pathData.length);
+        } else {
+            data = Arrays.copyOf(hash, hash.length + pathData.length);
+            System.arraycopy(pathData, 0, data, hash.length, pathData.length);
+        }
+
+        return sign(data, keyPath.getSource() | (makeCurrent ? SIGN_P1_DERIVE_AND_MAKE_CURRENT : SIGN_P1_DERIVE), algo);
     }
 
     /**
@@ -523,7 +575,20 @@ public class KeycardCommandSet {
      * @throws IOException communication error
      */
     public APDUResponse sign(byte[] data, int p1) throws IOException {
-        APDUCommand sign = secureChannel.protectedCommand(0x80, INS_SIGN, p1, 0x01, data);
+        return sign(data, p1, SIGN_P2_ECDSA);
+    }
+
+    /**
+     * Sends a SIGN APDU. The parameters are sent as-is.
+     *
+     * @param data the data to sign
+     * @param p1   the p1 parameter
+     * @param p2   the signing algorithm
+     * @return the raw card response
+     * @throws IOException communication error
+     */
+    public APDUResponse sign(byte[] data, int p1, int p2) throws IOException {
+        APDUCommand sign = secureChannel.protectedCommand(0x80, INS_SIGN, p1, p2, data);
         return secureChannel.transmit(apduChannel, sign);
     }
 
@@ -768,7 +833,7 @@ public class KeycardCommandSet {
      * @return the raw card response
      * @throws IOException communication error
      */
-    public APDUResponse init(String pin, String puk, String pairingPassword) throws IOException {
+    public APDUResponse init(String pin, String puk, String pairingPassword) throws IOException, APDUException {
         return this.init(pin, puk, pairingPassword, (byte) 0, (byte) 0);
     }
 
@@ -783,7 +848,7 @@ public class KeycardCommandSet {
      * @return the raw card response
      * @throws IOException communication error
      */
-    public APDUResponse init(String pin, String puk, String pairingPassword, byte pinRetries, byte pukRetries) throws IOException {
+    public APDUResponse init(String pin, String puk, String pairingPassword, byte pinRetries, byte pukRetries) throws IOException, APDUException {
         return this.init(pin, null, puk, pairingPasswordToSecret(pairingPassword), pinRetries, pukRetries);
     }
 
@@ -799,7 +864,7 @@ public class KeycardCommandSet {
      * @return the raw card response
      * @throws IOException communication error
      */
-    public APDUResponse init(String pin, String altPin, String puk, String pairingPassword, byte pinRetries, byte pukRetries) throws IOException {
+    public APDUResponse init(String pin, String altPin, String puk, String pairingPassword, byte pinRetries, byte pukRetries) throws IOException, APDUException {
         return this.init(pin, altPin, puk, pairingPasswordToSecret(pairingPassword), pinRetries, pukRetries);
     }
 
@@ -812,7 +877,7 @@ public class KeycardCommandSet {
      * @return the raw card response
      * @throws IOException communication error
      */
-    public APDUResponse init(String pin, String puk, byte[] sharedSecret) throws IOException {
+    public APDUResponse init(String pin, String puk, byte[] sharedSecret) throws IOException, APDUException {
         return init(pin, null, puk, sharedSecret, (byte) 0, (byte) 0);
     }
 
@@ -822,13 +887,27 @@ public class KeycardCommandSet {
      * @param pin          the PIN
      * @param pin          the alternative
      * @param puk          the PUK
-     * @param sharedSecret the shared secret for pairing
+     * @param sharedSecret the shared secret for pairing, ignored by a card using the version 2 secure channel, which
+     *                     has no pairing key to set
      * @param pinRetries   the number of allowed PIN retries
      * @param pukRetries   the number of allowed PUK retries
      * @return the raw card response
      * @throws IOException communication error
+     * @throws APDUException secure channel error
      */
-    public APDUResponse init(String pin, String altPin, String puk, byte[] sharedSecret, byte pinRetries, byte pukRetries) throws IOException {
+    public APDUResponse init(String pin, String altPin, String puk, byte[] sharedSecret, byte pinRetries, byte pukRetries) throws IOException, APDUException {
+        if(secureChannel instanceof SecureChannelV2) {
+            byte[] initData = initData(pin, altPin, puk, new byte[0], pinRetries, pukRetries);
+            secureChannel.autoOpenSecureChannel(apduChannel);
+            return secureChannel.transmit(apduChannel, secureChannel.protectedCommand(0x80, INS_INIT, 0, 0, initData));
+        }
+
+        byte[] initData = initData(pin, altPin, puk, sharedSecret, pinRetries, pukRetries);
+        APDUCommand init = new APDUCommand(0x80, INS_INIT, 0, 0, ((SecureChannelV1) secureChannel).oneShotEncrypt(initData));
+        return apduChannel.send(init);
+    }
+
+    private byte[] initData(String pin, String altPin, String puk, byte[] sharedSecret, byte pinRetries, byte pukRetries) {
         int baselen = pin.length() + puk.length() + sharedSecret.length;
         int extlen;
 
@@ -853,8 +932,7 @@ public class KeycardCommandSet {
             }
         }
 
-        APDUCommand init = new APDUCommand(0x80, INS_INIT, 0, 0, secureChannel.oneShotEncrypt(initData));
-        return apduChannel.send(init);
+        return initData;
     }
 
     /**
