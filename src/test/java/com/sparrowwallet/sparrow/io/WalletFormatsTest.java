@@ -4,6 +4,7 @@ import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.Network;
 import com.sparrowwallet.drongo.OutputDescriptor;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -61,11 +62,16 @@ public class WalletFormatsTest {
             for(String name : List.of("Vault", "Vault: 2 of 3 #1", "\u91D1\u5EAB", "wsh(old): x")) {
                 wallet.setName(name);
                 List<WalletExport> formats = wallet.getPolicyType() == PolicyType.MULTI_HD ? List.of(new Descriptor(), new SpecterDesktop(), new Bip129(), new ColdcardMultisig(),
-                        new PassportMultisig(), new KeystoneMultisig(), new JadeMultisig(), new BlueWalletMultisig(), new CoboVaultMultisig(), new CaravanMultisig()) :
-                        List.of(new Descriptor(), new SpecterDesktop());
+                        new PassportMultisig(), new KeystoneMultisig(), new JadeMultisig(), new BlueWalletMultisig(), new CoboVaultMultisig(),
+                        new CaravanMultisig(), new Electrum()) :
+                        List.of(new Descriptor(), new SpecterDesktop(), new Electrum());
                 for(WalletExport format : formats) {
                     String message = format.getName() + " " + wallet.getScriptType() + " " + name;
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    if(format instanceof Electrum && wallet.getScriptType() == ScriptType.P2TR) {
+                        Assertions.assertThrows(ExportException.class, () -> format.exportWallet(wallet, baos, null), message);
+                        continue;
+                    }
                     format.exportWallet(wallet, baos, null);
                     assertSameWallet(wallet, ((WalletImport)format).importWallet(new ByteArrayInputStream(baos.toByteArray()), null), message);
                 }

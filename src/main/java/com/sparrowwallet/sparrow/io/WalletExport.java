@@ -16,4 +16,7 @@ public interface WalletExport extends ImportExport {
     default boolean exportsAllWallets() {
         return false;
     }
+    default boolean isWalletExportSupported(Wallet wallet) {
+        return true;
+    }
 }

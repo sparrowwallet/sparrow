@@ -58,7 +58,7 @@ public class WalletExportDialog extends Dialog<Wallet> {
 
         Accordion exportAccordion = new Accordion();
         for(WalletExport exporter : exporters) {
-            if(!exporter.isDeprecated() || Config.get().isShowDeprecatedImportExport()) {
+            if((!exporter.isDeprecated() || Config.get().isShowDeprecatedImportExport()) && exporter.isWalletExportSupported(wallet)) {
                 FileWalletExportPane exportPane = new FileWalletExportPane(wallet, exporter);
                 exportAccordion.getPanes().add(exportPane);
             }

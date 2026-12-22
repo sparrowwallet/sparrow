@@ -82,7 +82,7 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
                     ElectrumKeystore ek = gson.fromJson(map.get(key), ElectrumKeystore.class);
                     if(ek.root_fingerprint == null && ek.ckcc_xfp != null) {
                         byte[] le = new byte[4];
-                        Utils.uint32ToByteArrayLE(Long.parseLong(ek.ckcc_xfp), le, 0);
+                        Utils.uint32ToByteArrayLE(ek.ckcc_xfp, le, 0);
                         ek.root_fingerprint = Utils.bytesToHex(le).toUpperCase(Locale.ROOT);
                     }
                     ew.keystores.put(key, ek);
@@ -196,17 +196,22 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
                 wallet.makeLabelsUnique(keystore);
                 wallet.getKeystores().add(keystore);
 
-                ExtendedKey.Header xpubHeader = ExtendedKey.Header.fromExtendedKey(ek.xpub);
-                scriptType = xpubHeader.getDefaultScriptType();
+                ScriptType keyScriptType = ExtendedKey.Header.fromExtendedKey(ek.xpub).getDefaultScriptType();
+                if(scriptType != null && keyScriptType != scriptType) {
+                    throw new ImportException("This wallet contains keys for different script types");
+                }
+                scriptType = keyScriptType;
             }
-
-            wallet.setScriptType(scriptType);
 
             if(ew.wallet_type.equals("standard")) {
                 wallet.setPolicyType(PolicyType.SINGLE_HD);
                 wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.SINGLE_HD, scriptType, wallet.getKeystores(), 1));
             } else if(ew.wallet_type.contains("of")) {
                 wallet.setPolicyType(PolicyType.MULTI_HD);
+                if(scriptType == ScriptType.P2PKH) {
+                    //Electrum multisig wallets with keys using the standard xpub header are P2SH
+                    scriptType = ScriptType.P2SH;
+                }
                 String[] mOfn = ew.wallet_type.split("of");
                 if(mOfn.length != 2) {
                     throw new ImportException("Could not determine the multisig policy from wallet type " + ew.wallet_type);
@@ -220,6 +225,8 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
             } else {
                 throw new ImportException("Unknown Electrum wallet type of " + ew.wallet_type);
             }
+
+            wallet.setScriptType(scriptType);
 
             if(ew.gap_limit != null) {
                 wallet.setGapLimit(ew.gap_limit);
@@ -313,6 +320,10 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
 
     @Override
     public void exportWallet(Wallet wallet, OutputStream outputStream, String password) throws ExportException {
+        if(!isWalletExportSupported(wallet)) {
+            throw new ExportException("A " + wallet.getScriptType().getDescription() + " wallet cannot be exported as an Electrum wallet file");
+        }
+
         try {
             ElectrumJsonWallet ew = new ElectrumJsonWallet();
             if(wallet.getPolicyType().equals(PolicyType.SINGLE_HD)) {
@@ -330,10 +341,15 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
             for(Keystore keystore : wallet.getKeystores()) {
                 ElectrumKeystore ek = new ElectrumKeystore();
 
+                ek.derivation = KeyDerivation.writePath(keystore.getKeyDerivation().getDerivation());
+                ek.root_fingerprint = keystore.getKeyDerivation().getMasterFingerprint();
+                if(!KeyDerivation.DEFAULT_WATCH_ONLY_FINGERPRINT.equals(ek.root_fingerprint)) {
+                    //Electrum upgrades a file without a seed version, and then keeps the root fingerprint of a key below depth 1 only from this field
+                    ek.ckcc_xfp = Utils.readUint32(Utils.hexToBytes(ek.root_fingerprint), 0);
+                }
+
                 if(keystore.getSource() == KeystoreSource.HW_USB || keystore.getSource() == KeystoreSource.HW_AIRGAPPED) {
                     ek.label = keystore.getLabel();
-                    ek.derivation = keystore.getKeyDerivation().getDerivationPath();
-                    ek.root_fingerprint = keystore.getKeyDerivation().getMasterFingerprint();
                     ek.xpub = keystore.getExtendedPublicKey().toString(xpubHeader);
                     if(keystore.getWalletModel().hasUsb()) {
                         ek.type = "hardware";
@@ -456,6 +472,13 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
     }
 
     @Override
+    public boolean isWalletExportSupported(Wallet wallet) {
+        List<ScriptType> scriptTypes = wallet.getPolicyType() == PolicyType.MULTI_HD ? List.of(ScriptType.P2SH, ScriptType.P2SH_P2WSH, ScriptType.P2WSH) :
+                List.of(ScriptType.P2PKH, ScriptType.P2SH_P2WPKH, ScriptType.P2WPKH);
+        return scriptTypes.contains(wallet.getScriptType());
+    }
+
+    @Override
     public boolean walletExportRequiresDecryption() {
         return true;
     }
@@ -475,7 +498,7 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
         public String xpub;
         public String xprv;
         public String hw_type;
-        public String ckcc_xfp;
+        public Long ckcc_xfp;
         public String root_fingerprint;
         public String label;
         public String soft_device_id;
