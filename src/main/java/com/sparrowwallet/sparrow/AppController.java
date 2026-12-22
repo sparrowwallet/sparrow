@@ -1330,12 +1330,9 @@ public class AppController implements Initializable {
 
             for(Wallet wallet : wallets) {
                 List<WalletTabData> walletTabData = getOpenWalletTabData();
-                List<ExtendedKey> xpubs = wallet.getKeystores().stream().map(Keystore::getExtendedPublicKey).filter(Objects::nonNull).collect(Collectors.toList());
                 Optional<WalletForm> optNewWalletForm = walletTabData.stream()
                         .map(WalletTabData::getWalletForm)
-                        .filter(wf -> wf.getSettingsWalletForm() != null && wf.getSettingsWalletForm().getWallet().getPolicyType() == PolicyType.MULTI_HD &&
-                                wf.getSettingsWalletForm().getWallet().getScriptType() == wallet.getScriptType() && !wf.getSettingsWalletForm().getWallet().isValid() &&
-                                wf.getSettingsWalletForm().getWallet().getKeystores().stream().map(Keystore::getExtendedPublicKey).anyMatch(xpubs::contains)).findFirst();
+                        .filter(wf -> wf.getSettingsWalletForm() != null && wf.getSettingsWalletForm().isCompletedBy(wallet)).findFirst();
                 if(optNewWalletForm.isPresent()) {
                     EventManager.get().post(new ExistingWalletImportedEvent(optNewWalletForm.get().getWalletId(), wallet));
                     selectTab(optNewWalletForm.get().getWallet());
@@ -1391,6 +1388,24 @@ public class AppController implements Initializable {
         return false;
     }
 
+    private boolean confirmSeparateWallet(Wallet wallet) {
+        for(WalletTabData walletTabData : getOpenWalletTabData()) {
+            WalletForm settingsWalletForm = walletTabData.getWalletForm().getSettingsWalletForm();
+            Optional<Keystore> optKeystore = settingsWalletForm == null ? Optional.empty() : settingsWalletForm.getContradictingKeystore(wallet);
+            if(optKeystore.isPresent()) {
+                KeyDerivation keyDerivation = optKeystore.get().getKeyDerivation();
+                Optional<ButtonType> optResponse = showWarningDialog("Add Separate Wallet?", "The key for [" + keyDerivation.getMasterFingerprint() +
+                        KeyDerivation.writePath(keyDerivation.getDerivation()).substring(1) + "] in this wallet is not the key of your keystore in " +
+                        settingsWalletForm.getWallet().getFullDisplayName() + ".\n\nIt will not complete that wallet, and you will not be able to sign for " +
+                        "this wallet with that keystore. Check the key with whoever provided this wallet.\n\nAdd it as a separate wallet?",
+                        ButtonType.CANCEL, ButtonType.OK);
+                return optResponse.isPresent() && optResponse.get() == ButtonType.OK;
+            }
+        }
+
+        return true;
+    }
+
     private void addImportedWallet(Wallet wallet) {
         if(AppServices.disallowAnyInvalidDerivationPaths(wallet)) {
             return;
@@ -1400,6 +1415,10 @@ public class AppController implements Initializable {
             wallet.checkWallet();
         } catch(InvalidWalletException e) {
             showErrorDialog("Error Importing Wallet", "The imported wallet is not valid: " + e.getMessage());
+            return;
+        }
+
+        if(!confirmSeparateWallet(wallet)) {
             return;
         }
 

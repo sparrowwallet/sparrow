@@ -1,6 +1,7 @@
 package com.sparrowwallet.sparrow.wallet;
 
 import com.google.common.eventbus.Subscribe;
+import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.policy.PolicyType;
@@ -112,6 +113,38 @@ public class WalletForm {
 
     public void setWallet(Wallet wallet) {
         throw new UnsupportedOperationException("Only SettingsWalletForm supports setWallet");
+    }
+
+    /**
+     * Whether this is an incomplete multisig wallet that contains one of the keys of the imported wallet
+     */
+    public boolean isCompletedBy(Wallet importedWallet) {
+        return isIncompleteMultisig() && getWallet().getScriptType() == importedWallet.getScriptType() && getWallet().getKeystores().stream().map(Keystore::getExtendedPublicKey)
+                .filter(Objects::nonNull).anyMatch(xpub -> importedWallet.getKeystores().stream().anyMatch(keystore -> xpub.hasSameKey(keystore.getExtendedPublicKey())));
+    }
+
+    /**
+     * Returns the keystore of the imported wallet, if any, with the key origin of one of the user's own keystores in this incomplete multisig wallet, but with a different key
+     */
+    public Optional<Keystore> getContradictingKeystore(Wallet importedWallet) {
+        if(!isIncompleteMultisig()) {
+            return Optional.empty();
+        }
+
+        return importedWallet.getKeystores().stream().filter(imported -> getWallet().getKeystores().stream()
+                .anyMatch(keystore -> keystore.getSource() != KeystoreSource.SW_WATCH && keystore.getExtendedPublicKey() != null && keystore.getKeyDerivation() != null
+                        && hasSameOrigin(keystore, imported) && !keystore.getExtendedPublicKey().hasSameKey(imported.getExtendedPublicKey()))).findFirst();
+    }
+
+    private boolean isIncompleteMultisig() {
+        return getWallet().getPolicyType() == PolicyType.MULTI_HD && !getWallet().isValid();
+    }
+
+    private static boolean hasSameOrigin(Keystore keystore, Keystore imported) {
+        String masterFingerprint = keystore.getKeyDerivation().getMasterFingerprint();
+        return masterFingerprint != null && !KeyDerivation.DEFAULT_WATCH_ONLY_FINGERPRINT.equals(masterFingerprint) && imported.getKeyDerivation() != null
+                && masterFingerprint.equals(imported.getKeyDerivation().getMasterFingerprint())
+                && keystore.getKeyDerivation().getDerivation().equals(imported.getKeyDerivation().getDerivation());
     }
 
     public WalletForm getSettingsWalletForm() {

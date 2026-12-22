@@ -365,17 +365,17 @@ public class SettingsController extends WalletFormController implements Initiali
         if(optionalResult.isPresent()) {
             QRScanDialog.Result result = optionalResult.get();
             if(result.outputDescriptor != null) {
-                replaceWalletFromDescriptor(result.outputDescriptor);
+                replaceWalletFromDescriptor(result.outputDescriptor, false);
             } else if(result.wallets != null) {
                 for(Wallet wallet : result.wallets) {
                     if(scriptType.getValue().equals(wallet.getScriptType()) && !wallet.getKeystores().isEmpty()) {
                         OutputDescriptor outputDescriptor = OutputDescriptor.getOutputDescriptor(wallet);
-                        rederiveAndReplaceWallet(outputDescriptor.toWallet());
+                        rederiveAndReplaceWallet(outputDescriptor.toWallet(), false);
                         break;
                     }
                 }
             } else if(result.payload != null && !result.payload.isEmpty()) {
-                setDescriptorText(result.payload);
+                setDescriptorText(result.payload, false);
             } else if(result.exception != null) {
                 log.error("Error scanning QR", result.exception);
                 AppServices.showErrorDialog("Error scanning QR", result.exception.getMessage());
@@ -507,28 +507,29 @@ public class SettingsController extends WalletFormController implements Initiali
                 }
             }
 
-            setDescriptorText(text.get().replace("\n", ""));
+            setDescriptorText(text.get().replace("\n", ""), true);
         }
     }
 
-    private void setDescriptorText(String text) {
+    private void setDescriptorText(String text, boolean edited) {
         try {
-            replaceWalletFromDescriptor(OutputDescriptor.getOutputDescriptor(text.trim().replace("\\", "")));
+            replaceWalletFromDescriptor(OutputDescriptor.getOutputDescriptor(text.trim().replace("\\", "")), edited);
         } catch(Exception e) {
             AppServices.showErrorDialog("Invalid output descriptor", e.getMessage());
         }
     }
 
-    private void replaceWalletFromDescriptor(OutputDescriptor outputDescriptor) {
+    private void replaceWalletFromDescriptor(OutputDescriptor outputDescriptor, boolean edited) {
         if(!outputDescriptor.hasStandardChildDerivations()) {
             AppServices.showWarningDialog("Non standard child derivation detected",
                     "Sparrow does not support non-BIP32 wallets without standard receive and change chains.\n\nThe provided descriptor will be amended if necessary.");
         }
 
-        rederiveAndReplaceWallet(outputDescriptor.toWallet());
+        rederiveAndReplaceWallet(outputDescriptor.toWallet(), edited);
     }
 
-    private void rederiveAndReplaceWallet(Wallet editedWallet) {
+    //The user's own keystores are kept wherever their key is provided, whatever its origin. Only an edit made here can change the path of a seed, or the origin of a device
+    private void rederiveAndReplaceWallet(Wallet editedWallet, boolean edited) {
         if(!walletForm.getWallet().isMasterWallet() && (editedWallet.getPolicyType() != walletForm.getMasterWallet().getPolicyType() || editedWallet.getScriptType() != walletForm.getMasterWallet().getScriptType())) {
             AppServices.showErrorDialog("Policy or Script Type Mismatch", "The provided output descriptor does not match the policy or script type of this wallet.");
             return;
@@ -548,37 +549,127 @@ public class SettingsController extends WalletFormController implements Initiali
         ((SettingsWalletForm)walletForm).updateKeystoreEncryption();
 
         boolean rederive = false;
-        for(Keystore keystore : editedWallet.getKeystores()) {
-            Optional<Keystore> optExisting = walletForm.getWallet().getKeystores().stream()
-                    .filter(k -> k.hasMasterPrivateKey() && k.getKeyDerivation() != null && k.getKeyDerivation().getMasterFingerprint() != null && keystore.getKeyDerivation() != null
-                            && k.getKeyDerivation().getMasterFingerprint().equals(keystore.getKeyDerivation().getMasterFingerprint())).findFirst();
+        Map<Integer, Keystore> providedKeystores = new LinkedHashMap<>();
+        Set<Integer> ownIndexes = new HashSet<>();
+        List<Keystore> absentKeystores = walletForm.getWallet().getKeystores().stream().filter(k -> k.getExtendedPublicKey() != null).collect(Collectors.toList());
+        for(int i = 0; i < editedWallet.getKeystores().size(); i++) {
+            Keystore keystore = editedWallet.getKeystores().get(i);
+            absentKeystores.removeIf(k -> isSameKey(keystore, k));
+            Optional<Keystore> optExisting = getExistingKeystore(keystore);
             if(optExisting.isPresent() && !keystore.hasMasterPrivateKey()) {
                 Keystore existing = optExisting.get();
-                keystore.setLabel(existing.getLabel());
+                Keystore providedKeystore = keystore.copy();
+                boolean sameKey = isSameKey(providedKeystore, existing);
+                boolean samePath = hasSameOrigin(providedKeystore, existing);
+                boolean editedPath = edited && existing.hasMasterPrivateKey() && !samePath && hasSameFingerprint(providedKeystore, existing);
+                //Another keystore may have been given the label of this one, and a wallet with duplicate labels is not valid
+                if(editedWallet.getKeystores().stream().noneMatch(k -> k != keystore && Objects.equals(k.getLabel(), existing.getLabel()))) {
+                    keystore.setLabel(existing.getLabel());
+                }
                 keystore.setSource(existing.getSource());
                 keystore.setWalletModel(existing.getWalletModel());
-                if(existing.getKeyDerivation().getDerivation().equals(keystore.getKeyDerivation().getDerivation())) {
+                if(sameKey && !editedPath) {
+                    boolean editedOrigin = edited && !existing.hasMasterPrivateKey() && keystore.getKeyDerivation() != null
+                            && keystore.getKeyDerivation().getMasterFingerprint() != null;
+                    if(!editedOrigin) {
+                        keystore.setKeyDerivation(existing.getKeyDerivation());
+                    }
                     keystore.setExtendedPublicKey(existing.getExtendedPublicKey());
                     keystore.setSilentPaymentScanAddress(existing.getSilentPaymentScanAddress());
+                } else if(samePath) {
+                    showKeyMismatch(providedKeystore);
+                    return;
                 } else {
                     rederive = true;
+                    if(!sameKey) {
+                        providedKeystores.put(i, providedKeystore);
+                        keystore.setExtendedPublicKey(null);
+                        keystore.setSilentPaymentScanAddress(null);
+                    }
                 }
                 if(existing.hasSeed()) {
                     keystore.setSeed(existing.getSeed());
                 } else if(existing.hasMasterPrivateExtendedKey()) {
                     keystore.setMasterPrivateExtendedKey(existing.getMasterPrivateExtendedKey());
                 }
+                ownIndexes.add(i);
+                absentKeystores.removeIf(k -> k == existing);
             }
         }
 
         if(rederive && editedWallet.isEncrypted()) {
-            rederiveAndReplaceEncryptedWallet(editedWallet);
+            rederiveAndReplaceEncryptedWallet(editedWallet, providedKeystores, ownIndexes, absentKeystores);
         } else {
-            replaceWallet(editedWallet);
+            try {
+                if(rederive) {
+                    walletForm.getStorage().restorePublicKeysFromSeed(editedWallet, null);
+                }
+                checkAndReplaceWallet(editedWallet, providedKeystores, ownIndexes, absentKeystores);
+            } catch(MnemonicException e) {
+                log.error("Error restoring public keys from seed", e);
+            }
         }
     }
 
-    private void rederiveAndReplaceEncryptedWallet(Wallet editedWallet) {
+    //The user's own keystore configured here with the key of the provided keystore, or else the seed keystore with its master fingerprint, which can derive any path
+    private Optional<Keystore> getExistingKeystore(Keystore keystore) {
+        List<Keystore> ownKeystores = walletForm.getWallet().getKeystores().stream().filter(k -> k.getSource() != KeystoreSource.SW_WATCH && k.getKeyDerivation() != null).toList();
+        List<Keystore> seedKeystores = ownKeystores.stream().filter(k -> k.hasMasterPrivateKey() && hasSameFingerprint(keystore, k)).toList();
+
+        return ownKeystores.stream().filter(k -> isSameKey(keystore, k)).findFirst()
+                .or(() -> seedKeystores.stream().filter(k -> hasSameOrigin(keystore, k)).findFirst())
+                .or(() -> seedKeystores.stream().findFirst());
+    }
+
+    private static boolean hasSameFingerprint(Keystore provided, Keystore existing) {
+        return provided.getKeyDerivation() != null && provided.getKeyDerivation().getMasterFingerprint() != null
+                && provided.getKeyDerivation().getMasterFingerprint().equals(existing.getKeyDerivation().getMasterFingerprint());
+    }
+
+    private static boolean hasSameOrigin(Keystore provided, Keystore existing) {
+        return hasSameFingerprint(provided, existing) && provided.getKeyDerivation().getDerivation().equals(existing.getKeyDerivation().getDerivation());
+    }
+
+    private static boolean isSameKey(Keystore provided, Keystore existing) {
+        if(provided.getExtendedPublicKey() != null) {
+            return provided.getExtendedPublicKey().hasSameKey(existing.getExtendedPublicKey());
+        }
+
+        return provided.getSilentPaymentScanAddress() != null && provided.getSilentPaymentScanAddress().equals(existing.getSilentPaymentScanAddress());
+    }
+
+    private void showKeyMismatch(Keystore provided) {
+        showErrorDialog("Key Mismatch", "The key provided for " + getKeyOrigin(provided) + " is not the key of the keystore configured here with that master fingerprint.\n\n" +
+                "The wallet has not been changed. Check the key against the one exported from this wallet.");
+    }
+
+    private static String getKeyOrigin(Keystore keystore) {
+        KeyDerivation keyDerivation = keystore.getKeyDerivation();
+        return "[" + keyDerivation.getMasterFingerprint() + KeyDerivation.writePath(keyDerivation.getDerivation()).substring(1) + "]";
+    }
+
+    private void checkAndReplaceWallet(Wallet editedWallet, Map<Integer, Keystore> providedKeystores, Set<Integer> ownIndexes, List<Keystore> absentKeystores) {
+        for(Map.Entry<Integer, Keystore> entry : providedKeystores.entrySet()) {
+            if(!isSameKey(entry.getValue(), editedWallet.getKeystores().get(entry.getKey()))) {
+                showKeyMismatch(entry.getValue());
+                return;
+            }
+        }
+
+        Wallet existingWallet = walletForm.getWallet();
+        boolean incomplete = existingWallet.getPolicyType() == PolicyType.MULTI_HD && !existingWallet.isValid();
+        if(incomplete && !absentKeystores.isEmpty()) {
+            boolean confirmed = editedWallet.getPolicyType() == PolicyType.MULTI_HD ? confirmImportedPolicy(editedWallet, ownIndexes, absentKeystores) :
+                    confirmSingleSignature(absentKeystores);
+            if(!confirmed) {
+                return;
+            }
+        }
+
+        replaceWallet(editedWallet);
+    }
+
+    private void rederiveAndReplaceEncryptedWallet(Wallet editedWallet, Map<Integer, Keystore> providedKeystores, Set<Integer> ownIndexes, List<Keystore> absentKeystores) {
         WalletPasswordDialog dlg = new WalletPasswordDialog(walletForm.getWallet().getMasterName(), WalletPasswordDialog.PasswordRequirement.LOAD);
         dlg.initOwner(apply.getScene().getWindow());
         Optional<SecureString> password = dlg.showAndWait();
@@ -591,7 +682,7 @@ public class SettingsController extends WalletFormController implements Initiali
                 Key key = new Key(encryptionFullKey.getPrivKeyBytes(), storage.getKeyDeriver().getSalt(), EncryptionType.Deriver.ARGON2);
                 try {
                     storage.restorePublicKeysFromSeed(editedWallet, key);
-                    replaceWallet(editedWallet);
+                    checkAndReplaceWallet(editedWallet, providedKeystores, ownIndexes, absentKeystores);
                 } catch(Exception e) {
                     log.error("Error restoring public keys from seed", e);
                 } finally {
@@ -604,7 +695,7 @@ public class SettingsController extends WalletFormController implements Initiali
                 if(keyDerivationService.getException() instanceof InvalidPasswordException) {
                     Optional<ButtonType> optResponse = showErrorDialog("Invalid Password", "The wallet password was invalid. Try again?", ButtonType.CANCEL, ButtonType.OK);
                     if(optResponse.isPresent() && optResponse.get().equals(ButtonType.OK)) {
-                        Platform.runLater(() -> rederiveAndReplaceEncryptedWallet(editedWallet));
+                        Platform.runLater(() -> rederiveAndReplaceEncryptedWallet(editedWallet, providedKeystores, ownIndexes, absentKeystores));
                     }
                 } else {
                     log.error("Error deriving wallet key", keyDerivationService.getException());
@@ -955,20 +1046,18 @@ public class SettingsController extends WalletFormController implements Initiali
         if(event.getExistingWalletId().equals(getWalletForm().getWalletId())) {
             Wallet importedWallet = event.getImportedWallet();
             List<Keystore> importedKeystores = importedWallet.getKeystores();
-            importedKeystores.stream().filter(keystore -> keystore.getLabel() != null)
-                    .forEach(keystore -> keystore.setLabel(keystore.getLabel().replaceAll("[\\p{Cc}\\p{Cf}]+", " ").trim()));
-            List<Keystore> nonWatchKeystores = walletForm.getWallet().getKeystores().stream().filter(k -> k.isValid() && k.getSource() != KeystoreSource.SW_WATCH).collect(Collectors.toList());
 
             //BIP129 requires a signer to verify its own key is present in the imported descriptor by an exact match, and not by a shortcut such as the master fingerprint
             Map<Integer, Keystore> ownKeystores = new LinkedHashMap<>();
             List<Keystore> absentKeystores = new ArrayList<>();
-            for(Keystore nonWatchKeystore : nonWatchKeystores) {
-                int index = IntStream.range(0, importedKeystores.size())
-                        .filter(i -> Objects.equals(nonWatchKeystore.getExtendedPublicKey(), importedKeystores.get(i).getExtendedPublicKey())).findFirst().orElse(-1);
-                if(index >= 0) {
-                    ownKeystores.put(index, nonWatchKeystore);
-                } else {
-                    absentKeystores.add(nonWatchKeystore);
+            for(Keystore keystore : walletForm.getWallet().getKeystores()) {
+                if(keystore.getExtendedPublicKey() != null) {
+                    int index = IntStream.range(0, importedKeystores.size()).filter(i -> isSameKey(importedKeystores.get(i), keystore)).findFirst().orElse(-1);
+                    if(index < 0) {
+                        absentKeystores.add(keystore);
+                    } else if(keystore.getSource() != KeystoreSource.SW_WATCH) {
+                        ownKeystores.put(index, keystore);
+                    }
                 }
             }
 
@@ -1001,6 +1090,8 @@ public class SettingsController extends WalletFormController implements Initiali
     //The imported policy, cosigners and the position of the user's own keys are adopted wholesale, so BIP129 requires the signer be shown them before they are
     private boolean confirmImportedPolicy(Wallet importedWallet, Set<Integer> ownIndexes, List<Keystore> absentKeystores) {
         List<Keystore> importedKeystores = importedWallet.getKeystores();
+        importedKeystores.stream().filter(keystore -> keystore.getLabel() != null)
+                .forEach(keystore -> keystore.setLabel(keystore.getLabel().replaceAll("[\\p{Cc}\\p{Cf}]+", " ").trim()));
         int threshold = importedWallet.getDefaultPolicy().getNumSignaturesRequired();
 
         StringBuilder content = new StringBuilder("This import completes the configuration of ").append(walletForm.getWallet().getFullDisplayName()).append(".\n\n");
@@ -1014,23 +1105,40 @@ public class SettingsController extends WalletFormController implements Initiali
 
         for(int i = 0; i < importedKeystores.size(); i++) {
             Keystore keystore = importedKeystores.get(i);
-            KeyDerivation keyDerivation = keystore.getKeyDerivation();
             content.append("Cosigner ").append(i + 1).append(": ").append(keystore.getLabel());
-            content.append(" [").append(keyDerivation.getMasterFingerprint()).append(KeyDerivation.writePath(keyDerivation.getDerivation()).substring(1)).append("]");
+            if(keystore.getKeyDerivation() != null && keystore.getKeyDerivation().getMasterFingerprint() != null) {
+                content.append(" ").append(getKeyOrigin(keystore));
+            }
             if(ownIndexes.contains(i)) {
                 content.append(" - your keystore");
             }
             content.append("\n");
         }
 
-        for(Keystore absentKeystore : absentKeystores) {
-            content.append("\nThe keystore ").append(absentKeystore.getLabel()).append(" configured here is not present in this import and will be removed. You will not be able to sign with it.\n");
-        }
-
+        appendAbsentKeystores(content, absentKeystores);
         content.append("\nVerify the quorum and the cosigner key origins above against those provided by the coordinator before applying.");
 
         Optional<ButtonType> optResponse = showWarningDialog("Complete Multisig Wallet?", content.toString(), ButtonType.CANCEL, ButtonType.OK);
         return optResponse.isPresent() && optResponse.get() == ButtonType.OK;
+    }
+
+    private boolean confirmSingleSignature(List<Keystore> absentKeystores) {
+        StringBuilder content = new StringBuilder("This is a single signature wallet, and will replace the multisig configuration of ");
+        content.append(walletForm.getWallet().getFullDisplayName()).append(".\n");
+        appendAbsentKeystores(content, absentKeystores);
+
+        Optional<ButtonType> optResponse = showWarningDialog("Replace Multisig Wallet?", content.toString(), ButtonType.CANCEL, ButtonType.OK);
+        return optResponse.isPresent() && optResponse.get() == ButtonType.OK;
+    }
+
+    private void appendAbsentKeystores(StringBuilder content, List<Keystore> absentKeystores) {
+        for(Keystore absentKeystore : absentKeystores) {
+            content.append("\nThe keystore ").append(absentKeystore.getLabel()).append(" configured here is not present in this import and will be removed.");
+            if(absentKeystore.getSource() != KeystoreSource.SW_WATCH) {
+                content.append(" You will not be able to sign with it.");
+            }
+            content.append("\n");
+        }
     }
 
     //Saves the wallet given the current key of the wallet file, and to change the password the existing key to decrypt the keystores with, which is cleared once the save completes
