@@ -4,6 +4,9 @@ import com.sparrowwallet.drongo.ExtendedKey;
 import com.sparrowwallet.drongo.KeyDerivation;
 import com.sparrowwallet.drongo.KeyPurpose;
 import com.sparrowwallet.drongo.Utils;
+import com.sparrowwallet.drongo.crypto.ECKey;
+import com.sparrowwallet.drongo.crypto.EncryptionType;
+import com.sparrowwallet.drongo.crypto.Key;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.protocol.HashIndex;
@@ -12,8 +15,15 @@ import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.FiatRate;
 import com.sparrowwallet.drongo.wallet.Keystore;
+import com.sparrowwallet.drongo.wallet.KeystoreSource;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
+import com.sparrowwallet.drongo.wallet.StandardAccount;
 import com.sparrowwallet.drongo.wallet.Wallet;
+import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.InteractionServices;
+import javafx.scene.Node;
+import javafx.scene.control.Alert;
+import javafx.scene.control.ButtonType;
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -26,15 +36,20 @@ import java.io.*;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Currency;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public class StorageTest extends IoTest {
     private static final String EXISTING_MNEMONIC = "response seminar brave tip suit recall often sound stick owner lottery motion";
     private static final String OPENED_MNEMONIC = "aware report movie exile buyer drum poverty supreme gym oppose float elegant";
+    private static final String COSIGNER_MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     private static final String DERIVATION = "m/84'/0'/0'";
 
     private static String existingXpub;
@@ -540,6 +555,155 @@ public class StorageTest extends IoTest {
             try(Stream<Path> paths = Files.walk(tempDir)) {
                 paths.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
             }
+        }
+    }
+
+    @Test
+    void accountTakesPassphraseOfSameSeed() throws Exception {
+        TestKey home = new TestKey("Home", EXISTING_MNEMONIC, "first");
+        TestKey office = new TestKey("Office", OPENED_MNEMONIC, "");
+        TestKey otherOffice = new TestKey("Office", OPENED_MNEMONIC, "second");
+        TestKey cosigner = new TestKey("Cosigner", COSIGNER_MNEMONIC, null);
+
+        for(boolean encrypted : new boolean[] {false, true}) {
+            for(TestKey second : List.of(office, otherOffice)) {
+                List<TestKey> masterKeys = List.of(home, second, cosigner);
+                for(List<TestKey> accountKeys : List.of(masterKeys, List.of(home, cosigner, second), List.of(second, home, cosigner),
+                        List.of(second, cosigner, home), List.of(cosigner, home, second), List.of(cosigner, second, home))) {
+                    Assertions.assertEquals(List.of(), reopenAccount(masterKeys, accountKeys, encrypted));
+                }
+            }
+        }
+    }
+
+    @Test
+    void accountWithSeedsOfSameWords() throws Exception {
+        TestKey cosigner = new TestKey("Cosigner", COSIGNER_MNEMONIC, null);
+        TestKey otherCosigner = new TestKey("Other", OPENED_MNEMONIC, null);
+
+        //The keystores of the master wallet may also have different derivation paths
+        for(int secondOffset : new int[] {0, 10}) {
+            TestKey first = new TestKey("First", EXISTING_MNEMONIC, "first");
+            TestKey second = new TestKey("Second", EXISTING_MNEMONIC, "second", secondOffset);
+            List<TestKey> masterKeys = List.of(first, second, cosigner);
+
+            Assertions.assertEquals(List.of("First", "Second"), reopenAccount(masterKeys, masterKeys, false));
+            Assertions.assertEquals(List.of("Second", "First"), reopenAccount(masterKeys, List.of(second, first, cosigner), false));
+            Assertions.assertEquals(List.of("Second", "First"), reopenAccount(masterKeys, List.of(second, cosigner, first), false));
+            Assertions.assertEquals(List.of("Second"), reopenAccount(masterKeys, List.of(second, cosigner), false));
+            Assertions.assertEquals(List.of("Second"), reopenAccount(masterKeys, List.of(second, cosigner, otherCosigner), false));
+        }
+    }
+
+    @Test
+    void accountWithOwnSeed() throws Exception {
+        TestKey home = new TestKey("Home", EXISTING_MNEMONIC, "first");
+        TestKey watchHome = new TestKey("Home", EXISTING_MNEMONIC, null);
+        TestKey office = new TestKey("Office", OPENED_MNEMONIC, "");
+        TestKey cosigner = new TestKey("Cosigner", COSIGNER_MNEMONIC, null);
+
+        Assertions.assertEquals(List.of("Home"), reopenAccount(List.of(watchHome, office, cosigner), List.of(home, office, cosigner), false));
+        Assertions.assertEquals(List.of("Home"), reopenAccount(List.of(office, watchHome, cosigner), List.of(home, office, cosigner), false));
+    }
+
+    /**
+     * Saves a wallet with an account and opens the file again, checking that the keys and addresses of both are unchanged.
+     *
+     * @return the labels of the account keystores a passphrase was requested for
+     */
+    private List<String> reopenAccount(List<TestKey> masterKeys, List<TestKey> accountKeys, boolean encrypted) throws Exception {
+        List<String> requested = new ArrayList<>();
+        Map<String, String> passphrases = Stream.concat(masterKeys.stream(), accountKeys.stream()).filter(testKey -> testKey.passphrase() != null)
+                .collect(Collectors.toMap(TestKey::label, TestKey::passphrase, (a, b) -> a));
+        AppServices.initialize(null, new InteractionServices() {
+            @Override
+            public Optional<ButtonType> showAlert(String title, String content, Alert.AlertType alertType, Node graphic, ButtonType... buttons) {
+                throw new IllegalStateException(title);
+            }
+
+            @Override
+            public Optional<String> requestPassphrase(String walletName, Keystore keystore) {
+                requested.add(keystore.getLabel());
+                return Optional.of(passphrases.get(keystore.getLabel()));
+            }
+        });
+
+        Wallet wallet = multisigWallet(masterKeys, 0);
+        wallet.setName("accounts");
+        Wallet account = wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        Wallet completedAccount = multisigWallet(accountKeys, 1);
+        account.getKeystores().clear();
+        account.getKeystores().addAll(completedAccount.getKeystores());
+        account.setDefaultPolicy(completedAccount.getDefaultPolicy());
+        List<ExtendedKey> masterXpubs = wallet.getKeystores().stream().map(Keystore::getExtendedPublicKey).toList();
+        List<ExtendedKey> accountXpubs = account.getKeystores().stream().map(Keystore::getExtendedPublicKey).toList();
+        String accountAddress = account.getFreshNode(KeyPurpose.RECEIVE).getAddress().toString();
+
+        Path accountsDir = Files.createTempDirectory(tempDir, "accounts");
+        Storage storage = new Storage(accountsDir.resolve("accounts.mv.db").toFile());
+        if(encrypted) {
+            ECKey encryptionKey = storage.getEncryptionKey("password");
+            Key key = new Key(encryptionKey.getPrivKeyBytes(), storage.getKeyDeriver().getSalt(), EncryptionType.Deriver.ARGON2);
+            wallet.encrypt(key);
+            account.encrypt(key);
+            storage.setEncryptionPubKey(ECKey.fromPublicOnly(encryptionKey));
+        } else {
+            storage.setEncryptionPubKey(Storage.NO_PASSWORD_KEY);
+        }
+        storage.saveWallet(wallet);
+        storage.saveWallet(account);
+        storage.closeAndWait();
+
+        Storage reopened = new Storage(storage.getWalletFile());
+        try {
+            WalletAndKey walletAndKey = encrypted ? reopened.loadEncryptedWallet("password") : reopened.loadUnencryptedWallet();
+            reopened.restorePublicKeysFromSeed(walletAndKey.getWallet(), walletAndKey.getKey());
+            Assertions.assertEquals(masterXpubs, walletAndKey.getWallet().getKeystores().stream().map(Keystore::getExtendedPublicKey).toList());
+
+            requested.clear();
+            WalletAndKey accountAndKey = walletAndKey.getChildWallets().keySet().iterator().next();
+            Wallet reopenedAccount = accountAndKey.getWallet();
+            Assertions.assertEquals(encrypted, reopenedAccount.isEncrypted());
+            reopened.restorePublicKeysFromSeed(reopenedAccount, accountAndKey.getKey());
+            Assertions.assertEquals(accountXpubs, reopenedAccount.getKeystores().stream().map(Keystore::getExtendedPublicKey).toList());
+            Assertions.assertEquals(accountAddress, reopenedAccount.getFreshNode(KeyPurpose.RECEIVE).getAddress().toString());
+        } finally {
+            reopened.closeAndWait();
+        }
+
+        return requested;
+    }
+
+    private static Wallet multisigWallet(List<TestKey> testKeys, int account) throws MnemonicException {
+        Wallet wallet = new Wallet();
+        wallet.setPolicyType(PolicyType.MULTI_HD);
+        wallet.setScriptType(ScriptType.P2WSH);
+        for(TestKey testKey : testKeys) {
+            wallet.getKeystores().add(testKey.getKeystore(account));
+        }
+        wallet.setDefaultPolicy(Policy.getPolicy(PolicyType.MULTI_HD, ScriptType.P2WSH, wallet.getKeystores(), 2));
+
+        return wallet;
+    }
+
+    /**
+     * A key held as a seed, or as a watch only key if there is no passphrase given
+     */
+    private record TestKey(String label, String mnemonic, String passphrase, int accountOffset) {
+        private TestKey(String label, String mnemonic, String passphrase) {
+            this(label, mnemonic, passphrase, 0);
+        }
+
+        private Keystore getKeystore(int account) throws MnemonicException {
+            DeterministicSeed seed = new DeterministicSeed(mnemonic, passphrase == null ? "first" : passphrase, 0, DeterministicSeed.Type.BIP39);
+            Keystore keystore = Keystore.fromSeed(seed, PolicyType.MULTI_HD, ScriptType.P2WSH.getDefaultDerivation(account + accountOffset));
+            keystore.setLabel(label);
+            if(passphrase == null) {
+                keystore.setSeed(null);
+                keystore.setSource(KeystoreSource.SW_WATCH);
+            }
+
+            return keystore;
         }
     }
 }

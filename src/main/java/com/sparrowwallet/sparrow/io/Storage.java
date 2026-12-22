@@ -3,6 +3,7 @@ package com.sparrowwallet.sparrow.io;
 import com.sparrowwallet.drongo.*;
 import com.sparrowwallet.drongo.crypto.*;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
@@ -169,8 +170,9 @@ public class Storage {
                 Keystore copyKeystore = copy.getKeystores().get(i);
                 if(copyKeystore.hasSeed() && copyKeystore.getSeed().getPassphrase() == null) {
                     if(copyKeystore.getSeed().needsPassphrase()) {
-                        if(!wallet.isMasterWallet() && wallet.getMasterWallet().getKeystores().size() == copy.getKeystores().size() && wallet.getMasterWallet().getKeystores().get(i).hasSeed()) {
-                            copyKeystore.getSeed().setPassphrase(wallet.getMasterWallet().getKeystores().get(i).getSeed().getPassphrase());
+                        SecureString masterPassphrase = wallet.isMasterWallet() ? null : getMasterPassphrase(wallet.getMasterWallet(), copy, i, key);
+                        if(masterPassphrase != null) {
+                            copyKeystore.getSeed().setPassphrase(masterPassphrase);
                         } else {
                             Optional<String> optionalPassphrase = AppServices.getInteractionServices().requestPassphrase(wallet.getFullDisplayName(), copyKeystore);
                             if(optionalPassphrase.isPresent()) {
@@ -228,6 +230,36 @@ public class Storage {
                 }
             }
         }
+    }
+
+    /**
+     * The passphrase entered for the seed of the master wallet that is also the seed at the given index of the decrypted account.
+     * An account completed from an import has its keystores in the order of the import, so the same seed may be at a different index in the master wallet.
+     *
+     * @return the passphrase, or null if there is no such seed in the master wallet, or if either wallet has more than one seed with the same words
+     */
+    private SecureString getMasterPassphrase(Wallet masterWallet, Wallet account, int index, Key key) {
+        List<DeterministicSeed> accountSeeds = account.getKeystores().stream().map(keystore -> getPassphraseSeed(keystore, key)).toList();
+        DeterministicSeed seed = accountSeeds.get(index);
+        List<DeterministicSeed> matchingSeeds = masterWallet.getKeystores().stream().map(keystore -> getPassphraseSeed(keystore, key))
+                .filter(masterSeed -> isSameMnemonic(seed, masterSeed)).toList();
+
+        //Seeds with the same words but different passphrases cannot be told apart
+        boolean unique = matchingSeeds.size() == 1 && accountSeeds.stream().filter(accountSeed -> isSameMnemonic(seed, accountSeed)).count() == 1;
+
+        return unique ? matchingSeeds.getFirst().getPassphrase() : null;
+    }
+
+    private DeterministicSeed getPassphraseSeed(Keystore keystore, Key key) {
+        if(!keystore.needsPassphrase() || (keystore.isEncrypted() && key == null)) {
+            return null;
+        }
+
+        return keystore.getSeed().isEncrypted() ? keystore.getSeed().decrypt(key) : keystore.getSeed();
+    }
+
+    private boolean isSameMnemonic(DeterministicSeed seed, DeterministicSeed other) {
+        return other != null && seed.getType() == other.getType() && seed.getMnemonicCode().equals(other.getMnemonicCode());
     }
 
     private void checkWalletNetwork(Wallet wallet) {
