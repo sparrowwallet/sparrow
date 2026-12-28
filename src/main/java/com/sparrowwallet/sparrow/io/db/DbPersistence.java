@@ -261,7 +261,8 @@ public class DbPersistence implements Persistence {
         }
 
         if(supportsNestedWallets(masterWallet)) {
-            List<Wallet> nestedWallets = childWallets.keySet().stream().map(WalletAndKey::getWallet).filter(Wallet::isNested).toList();
+            List<Wallet> nestedWallets = childWallets.keySet().stream().map(WalletAndKey::getWallet).filter(Wallet::isNested)
+                    .filter(wallet -> wallet.getKeystores().getFirst().getExternalPaymentCode() != null).toList();
             for(Wallet nestedWallet : getMissingNestedWallets(masterWallet, nestedWallets, unsavedNestedNames)) {
                 log.warn("Restoring a " + nestedWallet.getScriptType().getName() + " wallet of a contact as it was not completely saved");
                 try {

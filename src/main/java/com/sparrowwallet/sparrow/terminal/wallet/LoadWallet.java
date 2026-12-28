@@ -117,7 +117,12 @@ public class LoadWallet implements Runnable {
             }
             SparrowTerminal.addWallet(storage, walletAndKey.getWallet());
             for(Map.Entry<WalletAndKey, Storage> entry : walletAndKey.getChildWallets().entrySet()) {
-                openWallet(entry.getValue(), entry.getKey());
+                Wallet childWallet = entry.getKey().getWallet();
+                if(childWallet.isNested() && !walletAndKey.getWallet().getChildWallets().contains(childWallet)) {
+                    entry.getKey().clear();
+                } else {
+                    openWallet(entry.getValue(), entry.getKey());
+                }
             }
             if(walletAndKey.getWallet().isMasterWallet()) {
                 SparrowTerminal.get().getGuiThread().invokeLater(() -> {
@@ -133,6 +138,9 @@ public class LoadWallet implements Runnable {
             }
         } catch(Exception e) {
             log.error("Wallet Error", e);
+            if(walletAndKey.getWallet().isNested()) {
+                storage.skipNestedWallet(walletAndKey.getWallet());
+            }
             SparrowTerminal.get().getGuiThread().invokeLater(() -> SparrowTerminal.get().getGui().removeWindow(loadingDialog));
             showErrorDialog("Wallet Error", e.getMessage());
         } finally {

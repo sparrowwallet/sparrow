@@ -1307,13 +1307,21 @@ public class AppController implements Initializable {
             }
             AppController walletAppController = appController.addWalletTabOrWindow(storage, walletAndKey.getWallet(), forceSameWindow);
             for(Map.Entry<WalletAndKey, Storage> entry : walletAndKey.getChildWallets().entrySet()) {
-                openWallet(entry.getValue(), entry.getKey(), walletAppController, true);
+                Wallet childWallet = entry.getKey().getWallet();
+                if(childWallet.isNested() && !walletAndKey.getWallet().getChildWallets().contains(childWallet)) {
+                    entry.getKey().clear();
+                } else {
+                    openWallet(entry.getValue(), entry.getKey(), walletAppController, true);
+                }
             }
             if(walletAndKey.getWallet().isMasterWallet()) {
                 Platform.runLater(() -> selectTab(walletAndKey.getWallet()));
             }
         } catch(Exception e) {
             log.error("Error opening wallet", e);
+            if(walletAndKey.getWallet().isNested()) {
+                storage.skipNestedWallet(walletAndKey.getWallet());
+            }
             showErrorDialog("Error Opening Wallet", e.getMessage());
         } finally {
             walletAndKey.clear();

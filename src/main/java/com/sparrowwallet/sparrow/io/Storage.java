@@ -4,11 +4,14 @@ import com.sparrowwallet.drongo.*;
 import com.sparrowwallet.drongo.crypto.*;
 import com.sparrowwallet.drongo.policy.PolicyType;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
+import com.sparrowwallet.drongo.wallet.InvalidWalletException;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.AppServices;
+import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.NestedWalletsSkippedEvent;
 import com.sparrowwallet.sparrow.net.ServerType;
 import com.sparrowwallet.sparrow.SparrowWallet;
 import javafx.concurrent.ScheduledService;
@@ -33,6 +36,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,6 +59,7 @@ public class Storage {
     private Persistence persistence;
     private File walletFile;
     private volatile ECKey encryptionPubKey;    //set where the wallet is saved, and read by the queued updates that follow on another thread
+    private final List<Wallet> skippedNestedWallets = new CopyOnWriteArrayList<>();
     private final AtomicReference<ECKey> deleteBackupsKey = new AtomicReference<>();     //the key backups are to be deleted once the file is written with
 
     public Storage(File walletFile) {
@@ -178,6 +183,7 @@ public class Storage {
                             if(optionalPassphrase.isPresent()) {
                                 copyKeystore.getSeed().setPassphrase(optionalPassphrase.get());
                             } else {
+                                restoreNestedWalletKeys(wallet);
                                 return;
                             }
                         }
@@ -215,21 +221,54 @@ public class Storage {
             }
         }
 
-        for(Wallet childWallet : wallet.getChildWallets()) {
+        restoreNestedWalletKeys(wallet);
+    }
+
+    private void restoreNestedWalletKeys(Wallet wallet) {
+        boolean skipped = false;
+        for(Wallet childWallet : new ArrayList<>(wallet.getChildWallets())) {
             if(childWallet.isBip47()) {
                 try {
+                    if(!wallet.hasPaymentCode() || childWallet.getPolicyType() != PolicyType.SINGLE_HD) {
+                        throw new InvalidWalletException("Wallet does not support payment codes");
+                    }
+
                     Keystore masterKeystore = wallet.getKeystores().get(0);
                     Keystore keystore = childWallet.getKeystores().get(0);
+                    //The keys of a nested wallet are only ever those of the master wallet
+                    keystore.setSeed(null);
+                    keystore.setMasterPrivateExtendedKey(null);
+                    keystore.setSilentPaymentScanAddress(null);
                     keystore.setBip47ExtendedPrivateKey(masterKeystore.getBip47ExtendedPrivateKey());
                     List<ChildNumber> derivation = keystore.getKeyDerivation().getDerivation();
                     keystore.setKeyDerivation(new KeyDerivation(masterKeystore.getKeyDerivation().getMasterFingerprint(), derivation));
                     DeterministicKey pubKey = keystore.getBip47ExtendedPrivateKey().getKey().dropPrivateBytes().dropParent();
                     keystore.setExtendedPublicKey(new ExtendedKey(pubKey, keystore.getBip47ExtendedPrivateKey().getParentFingerprint(), derivation.get(derivation.size() - 1)));
+                    childWallet.checkWallet();
                 } catch(Exception e) {
-                    log.error("Cannot prepare BIP47 keystore", e);
+                    log.error("Not loading a nested wallet", e);
+                    skipNestedWallet(childWallet);
+                    skipped = true;
                 }
             }
         }
+
+        //A wallet that is not valid itself is not opened, as when its passphrase is not entered
+        if(skipped && wallet.isValid()) {
+            EventManager.get().post(new NestedWalletsSkippedEvent(wallet));
+        }
+    }
+
+    /**
+     * Removes a nested wallet that cannot be used from its open master wallet. It remains in the wallet file, and is kept to be included in any copy of the file.
+     */
+    public void skipNestedWallet(Wallet nestedWallet) {
+        nestedWallet.getMasterWallet().getChildWallets().remove(nestedWallet);
+        skippedNestedWallets.add(nestedWallet);
+    }
+
+    public List<Wallet> getSkippedNestedWallets() {
+        return skippedNestedWallets;
     }
 
     /**

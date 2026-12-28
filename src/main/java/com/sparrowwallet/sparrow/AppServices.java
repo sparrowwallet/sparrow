@@ -1636,6 +1636,13 @@ public class AppServices {
     }
 
     @Subscribe
+    public void nestedWalletsSkipped(NestedWalletsSkippedEvent event) {
+        String content = "Some of the payment code contacts in the wallet file could not be opened, as this wallet does not have the keys for them.\n\n" +
+                "Any funds received from these contacts are not shown. The contacts remain in the original wallet file.";
+        Platform.runLater(() -> showErrorDialog("Payment code contacts not opened", content));
+    }
+
+    @Subscribe
     public void mempoolRateSizes(MempoolRateSizesUpdatedEvent event) {
         if(event.getMempoolRateSizes() != null) {
             addMempoolRateSizes(event.getMempoolRateSizes());

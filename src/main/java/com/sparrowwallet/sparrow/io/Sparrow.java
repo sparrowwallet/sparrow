@@ -50,6 +50,11 @@ public class Sparrow implements WalletImport, WalletExport {
             for(Wallet childWallet : copy.getChildWallets()) {
                 tempStorage.saveWallet(childWallet);
             }
+            for(Wallet skippedWallet : storage.getSkippedNestedWallets()) {
+                if(copy.getChildWallet(skippedWallet.getName()) == null) {
+                    tempStorage.saveWallet(skippedWallet.copy());
+                }
+            }
             persistence.close();
             Files.copy(tempStorage.getWalletFile().toPath(), outputStream);
             outputStream.flush();
