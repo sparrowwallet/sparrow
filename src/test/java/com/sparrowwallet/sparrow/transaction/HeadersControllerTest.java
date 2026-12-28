@@ -12,6 +12,7 @@ import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
 import com.sparrowwallet.drongo.protocol.Transaction;
+import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
@@ -21,14 +22,17 @@ import com.sparrowwallet.drongo.wallet.Persistable;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletModel;
 import com.sparrowwallet.drongo.wallet.WalletNode;
+import com.sparrowwallet.sparrow.event.WalletHistoryChangedEvent;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Date;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 public class HeadersControllerTest {
     //BIP84 test vector account key at m/84'/0'/0'
@@ -60,6 +64,77 @@ public class HeadersControllerTest {
         Map<Integer, String> paymentLabels = Map.of(0, "Supplier", 1, "To self", 2, "a".repeat(300), 3, "Contractor", 4, "   ", 5, "No such output");
         Assertions.assertEquals(Map.of(new HashIndex(txid, 0), "Supplier", new HashIndex(txid, 2), "a".repeat(Persistable.MAX_LABEL_LENGTH)),
                 HeadersController.getExternalOutputLabels(wallet, transaction, paymentLabels));
+    }
+
+    /**
+     * A transaction making several payments is labelled with all of their labels, and its inputs and change take that label rather than the first payment's.
+     * A payment to the wallet keeps its own label.
+     */
+    @Test
+    public void inputsAndChangeOfASentTransactionTakeItsLabel() throws Exception {
+        Wallet wallet = createWallet();
+        wallet.setStoredBlockHeight(800000);
+        Iterator<WalletNode> receiveNodes = wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator();
+        WalletNode spentNode = receiveNodes.next();
+        WalletNode paidNode = receiveNodes.next();
+        WalletNode changeNode = wallet.getNode(KeyPurpose.CHANGE).getChildren().iterator().next();
+
+        Transaction transaction = new Transaction();
+        transaction.addInput(FUNDING_TXID, 0, new Script(new byte[0]));
+        transaction.addOutput(10000L, Address.fromString(EXTERNAL_ADDRESS));
+        transaction.addOutput(20000L, paidNode.getAddress());
+        transaction.addOutput(30000L, changeNode.getAddress());
+        Sha256Hash txid = transaction.getTxId();
+        BlockTransaction blockTransaction = new BlockTransaction(txid, 0, new Date(1700000000000L), 1000L, transaction);
+        wallet.updateTransactions(Map.of(txid, blockTransaction));
+
+        spend(spentNode, txid);
+        paidNode.getTransactionOutputs().add(new BlockTransactionHashIndex(txid, 0, null, null, 1, 20000L));
+        changeNode.getTransactionOutputs().add(new BlockTransactionHashIndex(txid, 0, null, null, 2, 30000L));
+
+        WalletHistoryChangedEvent event = new WalletHistoryChangedEvent(wallet, null, List.of(spentNode, paidNode, changeNode), List.of());
+        HeadersController.labelSentTransaction(event, txid, blockTransaction, "Supplier", new TreeMap<>(Map.of(0, "Supplier", 1, "Savings")));
+
+        Assertions.assertEquals("Supplier, Savings", blockTransaction.getLabel());
+        Assertions.assertEquals("Supplier, Savings (input)", spentNode.getTransactionOutputs().iterator().next().getSpentBy().getLabel());
+        Assertions.assertEquals("Savings (received)", paidNode.getTransactionOutputs().iterator().next().getLabel());
+        Assertions.assertEquals("Supplier, Savings (change)", changeNode.getTransactionOutputs().iterator().next().getLabel());
+    }
+
+    /**
+     * A transaction whose label was cleared while its tab stayed open is not labelled again by a later change to the wallet history, such as its
+     * confirmation, which leaves its inputs and outputs to take the next label entered.
+     */
+    @Test
+    public void aSentTransactionWithAClearedLabelIsNotLabelledAgain() throws Exception {
+        Wallet wallet = createWallet();
+        wallet.setStoredBlockHeight(800000);
+        Iterator<WalletNode> receiveNodes = wallet.getNode(KeyPurpose.RECEIVE).getChildren().iterator();
+        WalletNode spentNode = receiveNodes.next();
+        WalletNode paidNode = receiveNodes.next();
+        WalletNode changeNode = wallet.getNode(KeyPurpose.CHANGE).getChildren().iterator().next();
+
+        Transaction transaction = new Transaction();
+        transaction.addInput(FUNDING_TXID, 0, new Script(new byte[0]));
+        transaction.addOutput(10000L, Address.fromString(EXTERNAL_ADDRESS));
+        transaction.addOutput(20000L, paidNode.getAddress());
+        transaction.addOutput(30000L, changeNode.getAddress());
+        Sha256Hash txid = transaction.getTxId();
+        BlockTransaction blockTransaction = new BlockTransaction(txid, 0, new Date(1700000000000L), 1000L, transaction);
+        blockTransaction.setLabel("");
+        wallet.updateTransactions(Map.of(txid, blockTransaction));
+
+        spend(spentNode, txid);
+        paidNode.getTransactionOutputs().add(new BlockTransactionHashIndex(txid, 0, null, null, 1, 20000L));
+        changeNode.getTransactionOutputs().add(new BlockTransactionHashIndex(txid, 0, null, null, 2, 30000L));
+
+        WalletHistoryChangedEvent event = new WalletHistoryChangedEvent(wallet, null, List.of(spentNode, paidNode, changeNode), List.of());
+        Assertions.assertTrue(HeadersController.labelSentTransaction(event, txid, blockTransaction, "Supplier", new TreeMap<>(Map.of(0, "Supplier", 1, "Savings"))).isEmpty());
+
+        Assertions.assertEquals("", blockTransaction.getLabel());
+        Assertions.assertNull(spentNode.getTransactionOutputs().iterator().next().getSpentBy().getLabel());
+        Assertions.assertNull(paidNode.getTransactionOutputs().iterator().next().getLabel());
+        Assertions.assertNull(changeNode.getTransactionOutputs().iterator().next().getLabel());
     }
 
     /**

@@ -11,10 +11,19 @@ import java.util.*;
 public class WalletEntryLabelsChangedEvent extends WalletChangedEvent {
     //Contains the changed entry mapped to the entry that changed it, if changed recursively (otherwise null)
     private final Map<Entry, Entry> entrySourceMap;
+    //Contains the label an entry held before it was changed, where that is known and was not empty
+    private final Map<Entry, String> previousLabels = new HashMap<>();
     private final boolean propagate;
 
     public WalletEntryLabelsChangedEvent(Wallet wallet, Entry entry) {
         this(wallet, List.of(entry));
+    }
+
+    public WalletEntryLabelsChangedEvent(Wallet wallet, Entry entry, String previousLabel) {
+        this(wallet, entry);
+        if(previousLabel != null && !previousLabel.isEmpty()) {
+            previousLabels.put(entry, previousLabel);
+        }
     }
 
     public WalletEntryLabelsChangedEvent(Wallet wallet, List<Entry> entries) {
@@ -42,6 +51,10 @@ public class WalletEntryLabelsChangedEvent extends WalletChangedEvent {
 
     public Entry getSource(Entry entry) {
         return entrySourceMap.get(entry);
+    }
+
+    public String getPreviousLabel(Entry entry) {
+        return previousLabels.get(entry);
     }
 
     public boolean propagate() {

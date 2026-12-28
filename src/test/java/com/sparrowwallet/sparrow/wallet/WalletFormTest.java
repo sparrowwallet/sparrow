@@ -9,8 +9,10 @@ import com.sparrowwallet.drongo.Utils;
 import com.sparrowwallet.drongo.crypto.ECKey;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
 import com.sparrowwallet.drongo.protocol.Sha256Hash;
+import com.sparrowwallet.drongo.protocol.Transaction;
 import com.sparrowwallet.drongo.silentpayments.SilentPaymentScanAddress;
 import com.sparrowwallet.drongo.wallet.BlockTransaction;
 import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
@@ -19,6 +21,7 @@ import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.EventManager;
+import com.sparrowwallet.sparrow.event.WalletEntryLabelsChangedEvent;
 import com.sparrowwallet.sparrow.event.WalletHistoryFailedEvent;
 import com.sparrowwallet.sparrow.net.ServerException;
 import org.junit.jupiter.api.AfterEach;
@@ -29,12 +32,14 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Currency;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -326,6 +331,156 @@ public class WalletFormTest {
         } finally {
             walletForm.getWalletTransactionsEntry().unregisterForConfirmations();
         }
+    }
+
+    /**
+     * A transaction paying several labelled addresses takes the label of the first one, as the wallet history pass labels it, and passing that label on
+     * must leave each output with the label it took from its own address, and each of those addresses with its own label. An unlabelled address it pays
+     * still takes the transaction label.
+     */
+    @Test
+    public void keepsTheLabelEachOutputTookFromItsOwnAddress() {
+        Wallet wallet = testWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 2);
+        receiveNode(wallet, 0).setLabel("Alpha");
+        receiveNode(wallet, 1).setLabel("Beta");
+        BlockTransaction blockTransaction = pay(wallet, 0, 1, 2);
+        blockTransaction.setLabel("Alpha");
+        output(wallet, 0).setLabel("Alpha (received)");
+        output(wallet, 1).setLabel("Beta (received)");
+
+        TransactionEntry transactionEntry = new TransactionEntry(wallet, blockTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, transactionEntry), transactionEntry);
+
+        assertEquals("Alpha", receiveNode(wallet, 0).getLabel());
+        assertEquals("Alpha (received)", output(wallet, 0).getLabel());
+        assertEquals("Beta", receiveNode(wallet, 1).getLabel());
+        assertEquals("Beta (received)", output(wallet, 1).getLabel());
+        assertEquals("Alpha", receiveNode(wallet, 2).getLabel());
+        assertEquals("Alpha (received)", output(wallet, 2).getLabel());
+    }
+
+    /**
+     * Editing the label of that transaction replaces the labels passed on from the label it replaces, on outputs and on the addresses that held it, and
+     * keeps those of the other outputs and addresses.
+     */
+    @Test
+    public void passesAnEditedTransactionLabelOverTheLabelsPassedOnFromTheOneItReplaces() {
+        Wallet wallet = testWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 2);
+        receiveNode(wallet, 0).setLabel("Alpha");
+        receiveNode(wallet, 1).setLabel("Beta");
+        receiveNode(wallet, 2).setLabel("Alpha");
+        BlockTransaction blockTransaction = pay(wallet, 0, 1, 2);
+        blockTransaction.setLabel("Gamma");
+        output(wallet, 0).setLabel("Alpha (received)");
+        output(wallet, 1).setLabel("Beta (received)");
+        output(wallet, 2).setLabel("Alpha (received)");
+
+        TransactionEntry transactionEntry = new TransactionEntry(wallet, blockTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, transactionEntry, "Alpha"), transactionEntry);
+
+        assertEquals("Gamma", receiveNode(wallet, 0).getLabel());
+        assertEquals("Gamma (received)", output(wallet, 0).getLabel());
+        assertEquals("Beta", receiveNode(wallet, 1).getLabel());
+        assertEquals("Beta (received)", output(wallet, 1).getLabel());
+        assertEquals("Gamma", receiveNode(wallet, 2).getLabel());
+        assertEquals("Gamma (received)", output(wallet, 2).getLabel());
+    }
+
+    /**
+     * Clearing the transaction label clears the output labels passed on from it and keeps the labels of addresses, so that a label entered after it
+     * still reaches those outputs.
+     */
+    @Test
+    public void passesALabelEnteredAfterTheTransactionLabelWasCleared() {
+        Wallet wallet = testWallet();
+        wallet.getNode(KeyPurpose.RECEIVE).fillToIndex(wallet, 2);
+        receiveNode(wallet, 0).setLabel("Alpha");
+        receiveNode(wallet, 1).setLabel("Beta");
+        receiveNode(wallet, 2).setLabel("Alpha");
+        BlockTransaction blockTransaction = pay(wallet, 0, 1, 2);
+        blockTransaction.setLabel("");
+        output(wallet, 0).setLabel("Alpha (received)");
+        output(wallet, 1).setLabel("Beta (received)");
+        output(wallet, 2).setLabel("Alpha (received)");
+
+        TransactionEntry transactionEntry = new TransactionEntry(wallet, blockTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, transactionEntry, "Alpha"), transactionEntry);
+
+        assertNull(output(wallet, 0).getLabel());
+        assertEquals("Beta (received)", output(wallet, 1).getLabel());
+        assertNull(output(wallet, 2).getLabel());
+        assertEquals("Alpha", receiveNode(wallet, 0).getLabel());
+        assertEquals("Alpha", receiveNode(wallet, 2).getLabel());
+
+        blockTransaction.setLabel("Gamma");
+        TransactionEntry relabelledEntry = new TransactionEntry(wallet, blockTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, relabelledEntry, ""), relabelledEntry);
+
+        assertEquals("Gamma (received)", output(wallet, 0).getLabel());
+        assertEquals("Beta (received)", output(wallet, 1).getLabel());
+        assertEquals("Gamma (received)", output(wallet, 2).getLabel());
+        assertEquals("Alpha", receiveNode(wallet, 0).getLabel());
+        assertEquals("Beta", receiveNode(wallet, 1).getLabel());
+        assertEquals("Alpha", receiveNode(wallet, 2).getLabel());
+    }
+
+    /**
+     * The inputs of an edited transaction follow the same rule: one labelled from the label it replaces takes the new one, and one labelled otherwise
+     * keeps its label. Clearing the transaction label then clears the input label passed on from it, and keeps the other.
+     */
+    @Test
+    public void passesAnEditedTransactionLabelOverTheInputLabelsPassedOnFromTheOneItReplaces() {
+        Wallet wallet = testWallet();
+        pay(wallet, 0, 1);
+        Transaction spend = new Transaction();
+        spend.addInput(output(wallet, 0).getHash(), 0, new Script(new byte[0]));
+        spend.addInput(output(wallet, 1).getHash(), 1, new Script(new byte[0]));
+        BlockTransaction spendTransaction = new BlockTransaction(spend.getTxId(), HEIGHT, new Date(1700000600000L), 0L, spend);
+        wallet.updateTransactions(Map.of(spend.getTxId(), spendTransaction));
+        spendTransaction.setLabel("Gamma");
+        output(wallet, 0).setSpentBy(new BlockTransactionHashIndex(spend.getTxId(), HEIGHT, spendTransaction.getDate(), 0L, 0, 10000L, null, "Alpha (input)"));
+        output(wallet, 1).setSpentBy(new BlockTransactionHashIndex(spend.getTxId(), HEIGHT, spendTransaction.getDate(), 0L, 1, 10000L, null, "Other (input)"));
+
+        TransactionEntry transactionEntry = new TransactionEntry(wallet, spendTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, transactionEntry, "Alpha"), transactionEntry);
+
+        assertEquals("Gamma (input)", output(wallet, 0).getSpentBy().getLabel());
+        assertEquals("Other (input)", output(wallet, 1).getSpentBy().getLabel());
+
+        spendTransaction.setLabel("");
+        TransactionEntry clearedEntry = new TransactionEntry(wallet, spendTransaction, Map.of(), Map.of());
+        passOnTransactionLabels(wallet, new WalletEntryLabelsChangedEvent(wallet, clearedEntry, "Gamma"), clearedEntry);
+
+        assertNull(output(wallet, 0).getSpentBy().getLabel());
+        assertEquals("Other (input)", output(wallet, 1).getSpentBy().getLabel());
+    }
+
+    private static void passOnTransactionLabels(Wallet wallet, WalletEntryLabelsChangedEvent event, TransactionEntry transactionEntry) {
+        WalletForm.passOnTransactionLabels(wallet, event, Map.of(transactionEntry.getBlockTransaction().getHash(), transactionEntry), new LinkedHashMap<>());
+    }
+
+    private static BlockTransaction pay(Wallet wallet, int... indexes) {
+        wallet.setStoredBlockHeight(HEIGHT);
+        Transaction transaction = new Transaction();
+        transaction.addInput(TXID, 0, new Script(new byte[0]));
+        for(int index : indexes) {
+            transaction.addOutput(10000L, receiveNode(wallet, index).getAddress());
+        }
+
+        Date date = new Date(1700000000000L);
+        BlockTransaction blockTransaction = new BlockTransaction(transaction.getTxId(), HEIGHT, date, 0L, transaction);
+        wallet.updateTransactions(Map.of(transaction.getTxId(), blockTransaction));
+        for(int i = 0; i < indexes.length; i++) {
+            receiveNode(wallet, indexes[i]).getTransactionOutputs().add(new BlockTransactionHashIndex(transaction.getTxId(), HEIGHT, date, 0L, i, 10000L));
+        }
+
+        return blockTransaction;
+    }
+
+    private static BlockTransactionHashIndex output(Wallet wallet, int index) {
+        return receiveNode(wallet, index).getTransactionOutputs().iterator().next();
     }
 
     /**

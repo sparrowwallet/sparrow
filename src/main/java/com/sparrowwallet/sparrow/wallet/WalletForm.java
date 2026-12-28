@@ -841,37 +841,13 @@ public class WalletForm {
                             labelChangedEntries.put(new TransactionEntry(event.getWallet(), blockTransaction, Collections.emptyMap(), Collections.emptyMap()), entry);
                         }
                     }
+                } else if(entry instanceof TransactionEntry transactionEntry && event.getPreviousLabel(entry) != null) {
+                    transactionEntries.put(transactionEntry.getBlockTransaction().getHash(), entry);
                 }
             }
 
             if(!transactionEntries.isEmpty()) {
-                for(KeyPurpose keyPurpose : KeyPurpose.DEFAULT_PURPOSES) {
-                    for(WalletNode childNode : wallet.getNode(keyPurpose).getChildren()) {
-                        for(BlockTransactionHashIndex receivedRef : childNode.getTransactionOutputs()) {
-                            Entry entry = transactionEntries.get(receivedRef.getHash());
-                            if(entry != null) {
-                                String prevRefLabel = "";
-                                if((receivedRef.getLabel() == null || receivedRef.getLabel().isEmpty()
-                                        || receivedRef.getLabel().endsWith(" (sent)") || receivedRef.getLabel().endsWith(" (change)") || receivedRef.getLabel().endsWith(" (received)"))
-                                        && wallet.getStandardAccountType() != StandardAccount.WHIRLPOOL_PREMIX) {
-                                    prevRefLabel = receivedRef.getLabel() == null ? "" : receivedRef.getLabel();
-                                    receivedRef.setLabel(entry.getLabel() + (keyPurpose == KeyPurpose.CHANGE ? (event.getWallet().isBip47() ? " (sent)" : " (change)") : " (received)"));
-                                    labelChangedEntries.put(new HashIndexEntry(event.getWallet(), receivedRef, HashIndexEntry.Type.OUTPUT, keyPurpose), entry);
-                                }
-                                if(childNode.getLabel() == null || childNode.getLabel().isEmpty()
-                                        || prevRefLabel.equals(childNode.getLabel() + " (sent)") || prevRefLabel.equals(childNode.getLabel() + " (change)") || prevRefLabel.equals(childNode.getLabel() + " (received)")) {
-                                    childNode.setLabel(entry.getLabel());
-                                    labelChangedEntries.put(new NodeEntry(event.getWallet(), childNode, false), entry);
-                                }
-                            }
-                            Entry spendingEntry = receivedRef.isSpent() ? transactionEntries.get(receivedRef.getSpentBy().getHash()) : null;
-                            if(spendingEntry != null && (receivedRef.getSpentBy().getLabel() == null || receivedRef.getSpentBy().getLabel().isEmpty() || receivedRef.getSpentBy().getLabel().endsWith(" (input)"))) {
-                                receivedRef.getSpentBy().setLabel(spendingEntry.getLabel() + " (input)");
-                                labelChangedEntries.put(new HashIndexEntry(event.getWallet(), receivedRef.getSpentBy(), HashIndexEntry.Type.INPUT, keyPurpose), spendingEntry);
-                            }
-                        }
-                    }
-                }
+                passOnTransactionLabels(wallet, event, transactionEntries, labelChangedEntries);
             }
 
             if(!labelChangedEntries.isEmpty()) {
@@ -880,6 +856,51 @@ public class WalletForm {
                 Platform.runLater(() -> EventManager.get().post(new WalletDataChangedEvent(wallet)));
             }
         }
+    }
+
+    /**
+     * Passes the label of each changed transaction on to the wallet's inputs and outputs in it and to their addresses. A label is only replaced where it
+     * is empty or was passed on from the label the transaction held before, so the label each output took from its own address is kept, as is a label
+     * set by the user. Clearing the transaction label clears the input and output labels passed on from it, so that they take the next label it is given,
+     * and keeps the labels of addresses, which may have been entered for them.
+     */
+    static void passOnTransactionLabels(Wallet wallet, WalletEntryLabelsChangedEvent event, Map<Sha256Hash, Entry> transactionEntries, Map<Entry, Entry> labelChangedEntries) {
+        for(KeyPurpose keyPurpose : KeyPurpose.DEFAULT_PURPOSES) {
+            for(WalletNode childNode : wallet.getNode(keyPurpose).getChildren()) {
+                for(BlockTransactionHashIndex receivedRef : childNode.getTransactionOutputs()) {
+                    Entry entry = transactionEntries.get(receivedRef.getHash());
+                    if(entry != null) {
+                        boolean cleared = entry.getLabel() == null || entry.getLabel().isEmpty();
+                        String prevRefLabel = "";
+                        if(isReplaced(receivedRef.getLabel(), event.getPreviousLabel(entry), cleared, " (sent)", " (change)", " (received)")
+                                && wallet.getStandardAccountType() != StandardAccount.WHIRLPOOL_PREMIX) {
+                            prevRefLabel = receivedRef.getLabel() == null ? "" : receivedRef.getLabel();
+                            receivedRef.setLabel(cleared ? null : entry.getLabel() + (keyPurpose == KeyPurpose.CHANGE ? (event.getWallet().isBip47() ? " (sent)" : " (change)") : " (received)"));
+                            labelChangedEntries.put(new HashIndexEntry(event.getWallet(), receivedRef, HashIndexEntry.Type.OUTPUT, keyPurpose), entry);
+                        }
+                        if(!cleared && (childNode.getLabel() == null || childNode.getLabel().isEmpty()
+                                || prevRefLabel.equals(childNode.getLabel() + " (sent)") || prevRefLabel.equals(childNode.getLabel() + " (change)") || prevRefLabel.equals(childNode.getLabel() + " (received)"))) {
+                            childNode.setLabel(entry.getLabel());
+                            labelChangedEntries.put(new NodeEntry(event.getWallet(), childNode, false), entry);
+                        }
+                    }
+                    Entry spendingEntry = receivedRef.isSpent() ? transactionEntries.get(receivedRef.getSpentBy().getHash()) : null;
+                    boolean spendingCleared = spendingEntry != null && (spendingEntry.getLabel() == null || spendingEntry.getLabel().isEmpty());
+                    if(spendingEntry != null && isReplaced(receivedRef.getSpentBy().getLabel(), event.getPreviousLabel(spendingEntry), spendingCleared, " (input)")) {
+                        receivedRef.getSpentBy().setLabel(spendingCleared ? null : spendingEntry.getLabel() + " (input)");
+                        labelChangedEntries.put(new HashIndexEntry(event.getWallet(), receivedRef.getSpentBy(), HashIndexEntry.Type.INPUT, keyPurpose), spendingEntry);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean isReplaced(String label, String previousTransactionLabel, boolean cleared, String... suffixes) {
+        if(label == null || label.isEmpty()) {
+            return !cleared;
+        }
+
+        return previousTransactionLabel != null && Arrays.stream(suffixes).anyMatch(suffix -> label.equals(previousTransactionLabel + suffix));
     }
 
     @Subscribe

@@ -2061,45 +2061,63 @@ public class HeadersController extends TransactionFormController implements Init
         return spendsWalletCoin ? externalOutputLabels : Collections.emptyMap();
     }
 
+    /**
+     * Labels a transaction created in this tab once it reaches the wallet history, with the labels of the outputs it pays the wallet and of the inputs
+     * it spends, and returns the entries labelled.
+     */
+    static List<Entry> labelSentTransaction(WalletHistoryChangedEvent event, Sha256Hash txid, BlockTransaction blockTransaction, String firstPaymentLabel,
+                                            Map<Integer, String> outputIndexLabels) {
+        //A label cleared since the transaction was sent is not given again, leaving its inputs and outputs to take the next label entered
+        if(blockTransaction != null && blockTransaction.getLabel() != null && blockTransaction.getLabel().isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<Entry> changedLabelEntries = new ArrayList<>();
+        if(blockTransaction != null && blockTransaction.getLabel() == null) {
+            String name = firstPaymentLabel;
+            if(outputIndexLabels.size() > 1) {
+                StringJoiner joiner = new StringJoiner(", ");
+                outputIndexLabels.values().forEach(joiner::add);
+                name = joiner.toString();
+
+                Matcher matcher = TransactionEntry.REPLACED_BY_FEE_SUFFIX.matcher(name);
+                name = matcher.replaceAll("$1");
+                matcher.reset();
+                if(matcher.find()) {
+                    name += matcher.group(2);
+                }
+            }
+            blockTransaction.setLabel(name != null && name.length() > BlockTransaction.MAX_LABEL_LENGTH ? name.substring(0, BlockTransaction.MAX_LABEL_LENGTH) : name);
+            changedLabelEntries.add(new TransactionEntry(event.getWallet(), blockTransaction, Collections.emptyMap(), Collections.emptyMap()));
+        }
+
+        //Inputs and change take the label of the transaction, which joins the labels of its payments where it makes several
+        String transactionLabel = blockTransaction != null && blockTransaction.getLabel() != null ? blockTransaction.getLabel() : firstPaymentLabel;
+        for(WalletNode walletNode : event.getHistoryChangedNodes()) {
+            for(BlockTransactionHashIndex output : walletNode.getTransactionOutputs()) {
+                if(output.getHash().equals(txid) && output.getLabel() == null) { //If we send to ourselves, usually change
+                    String label = outputIndexLabels.containsKey((int)output.getIndex()) ? outputIndexLabels.get((int)output.getIndex()) : transactionLabel;
+                    output.setLabel(label + (walletNode.getKeyPurpose() == KeyPurpose.CHANGE ? (walletNode.getWallet().isBip47() ? " (sent)" : " (change)") : " (received)"));
+                    changedLabelEntries.add(new HashIndexEntry(event.getWallet(), output, HashIndexEntry.Type.OUTPUT, walletNode.getKeyPurpose()));
+                }
+                if(output.getSpentBy() != null && output.getSpentBy().getHash().equals(txid) && output.getSpentBy().getLabel() == null && transactionLabel != null) { //The norm - sending out
+                    output.getSpentBy().setLabel(transactionLabel + " (input)");
+                    changedLabelEntries.add(new HashIndexEntry(event.getWallet(), output.getSpentBy(), HashIndexEntry.Type.INPUT, walletNode.getKeyPurpose()));
+                }
+            }
+        }
+
+        return changedLabelEntries;
+    }
+
     @Subscribe
     public void walletHistoryChanged(WalletHistoryChangedEvent event) {
         //Update tx and input/output reference labels on history changed wallet if this txid matches and label is null
         if(headersForm.getSigningWallet() != null && !(headersForm.getSigningWallet() instanceof FinalizingPSBTWallet)) {
             Sha256Hash txid = headersForm.getTransaction().getTxId();
 
-            List<Entry> changedLabelEntries = new ArrayList<>();
             BlockTransaction blockTransaction = event.getWallet().getWalletTransaction(txid);
-            if(blockTransaction != null && blockTransaction.getLabel() == null) {
-                String name = headersForm.getName();
-                if(outputIndexLabels.size() > 1) {
-                    StringJoiner joiner = new StringJoiner(", ");
-                    outputIndexLabels.values().forEach(joiner::add);
-                    name = joiner.toString();
-
-                    Matcher matcher = TransactionEntry.REPLACED_BY_FEE_SUFFIX.matcher(name);
-                    name = matcher.replaceAll("$1");
-                    matcher.reset();
-                    if(matcher.find()) {
-                        name += matcher.group(2);
-                    }
-                }
-                blockTransaction.setLabel(name != null && name.length() > BlockTransaction.MAX_LABEL_LENGTH ? name.substring(0, BlockTransaction.MAX_LABEL_LENGTH) : name);
-                changedLabelEntries.add(new TransactionEntry(event.getWallet(), blockTransaction, Collections.emptyMap(), Collections.emptyMap()));
-            }
-
-            for(WalletNode walletNode : event.getHistoryChangedNodes()) {
-                for(BlockTransactionHashIndex output : walletNode.getTransactionOutputs()) {
-                    if(output.getHash().equals(txid) && output.getLabel() == null) { //If we send to ourselves, usually change
-                        String label = outputIndexLabels.containsKey((int)output.getIndex()) ? outputIndexLabels.get((int)output.getIndex()) : headersForm.getName();
-                        output.setLabel(label + (walletNode.getKeyPurpose() == KeyPurpose.CHANGE ? (walletNode.getWallet().isBip47() ? " (sent)" : " (change)") : " (received)"));
-                        changedLabelEntries.add(new HashIndexEntry(event.getWallet(), output, HashIndexEntry.Type.OUTPUT, walletNode.getKeyPurpose()));
-                    }
-                    if(output.getSpentBy() != null && output.getSpentBy().getHash().equals(txid) && output.getSpentBy().getLabel() == null && headersForm.getName() != null) { //The norm - sending out
-                        output.getSpentBy().setLabel(headersForm.getName() + " (input)");
-                        changedLabelEntries.add(new HashIndexEntry(event.getWallet(), output.getSpentBy(), HashIndexEntry.Type.INPUT, walletNode.getKeyPurpose()));
-                    }
-                }
-            }
+            List<Entry> changedLabelEntries = labelSentTransaction(event, txid, blockTransaction, headersForm.getName(), outputIndexLabels);
 
             if(!changedLabelEntries.isEmpty()) {
                 Platform.runLater(() -> EventManager.get().post(new WalletEntryLabelsChangedEvent(event.getWallet(), changedLabelEntries)));
