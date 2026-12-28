@@ -11,12 +11,18 @@ import com.sparrowwallet.drongo.crypto.EncryptionType;
 import com.sparrowwallet.drongo.crypto.Key;
 import com.sparrowwallet.drongo.policy.Policy;
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.protocol.Script;
 import com.sparrowwallet.drongo.protocol.ScriptType;
+import com.sparrowwallet.drongo.protocol.Sha256Hash;
+import com.sparrowwallet.drongo.protocol.Transaction;
+import com.sparrowwallet.drongo.wallet.BlockTransaction;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
 import com.sparrowwallet.drongo.wallet.DeterministicSeed;
 import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.KeystoreSource;
 import com.sparrowwallet.drongo.wallet.MasterPrivateExtendedKey;
 import com.sparrowwallet.drongo.wallet.StandardAccount;
+import com.sparrowwallet.drongo.wallet.Status;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletNode;
 import com.sparrowwallet.sparrow.AppServices;
@@ -40,6 +46,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -47,8 +54,12 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * The nested wallets of a file, both when it is opened and when it is imported
@@ -271,6 +282,56 @@ public class NestedWalletTest {
         } finally {
             exportedStorage.closeAndWait();
         }
+    }
+
+    @Test
+    public void exportedWalletKeepsFrozenCoins() throws Exception {
+        Wallet wallet = seedWallet(1, PolicyType.SINGLE_HD, ScriptType.P2WPKH, "");
+        wallet.addChildWallet(StandardAccount.ACCOUNT_1);
+        addContact(wallet);
+        addCoins(wallet);
+        wallet.getChildWallets().forEach(NestedWalletTest::addCoins);
+        List<String> frozenCoins = frozenCoins(wallet);
+        Assertions.assertEquals(1 + wallet.getChildWallets().size(), frozenCoins.size());
+        File walletFile = save(wallet, null);
+
+        Storage storage = new Storage(walletFile);
+        File exportedFile = walletFile.toPath().resolveSibling("exported.mv.db").toFile();
+        try {
+            Wallet opened = storage.loadUnencryptedWallet().getWallet();
+            storage.restorePublicKeysFromSeed(opened, null);
+            setOpenWallet(storage, opened);
+            try(OutputStream outputStream = new FileOutputStream(exportedFile)) {
+                new Sparrow().exportWallet(opened, outputStream, null);
+            }
+        } finally {
+            storage.closeAndWait();
+        }
+
+        Assertions.assertEquals(frozenCoins, frozenCoins(open(exportedFile, null)));
+    }
+
+    /**
+     * Adds a frozen and an unfrozen coin to the first receive address of the wallet
+     */
+    private static void addCoins(Wallet wallet) {
+        WalletNode node = wallet.getFreshNode(KeyPurpose.RECEIVE);
+        Transaction transaction = new Transaction();
+        transaction.addInput(Sha256Hash.of(wallet.getName().getBytes(StandardCharsets.UTF_8)), 0, new Script(new byte[0]));
+        transaction.addOutput(1000, node.getAddress());
+        transaction.addOutput(2000, node.getAddress());
+        Sha256Hash txid = transaction.getTxId();
+        wallet.updateTransactions(Map.of(txid, new BlockTransaction(txid, 100, new Date(), 1L, transaction)));
+
+        BlockTransactionHashIndex frozen = new BlockTransactionHashIndex(txid, 100, new Date(), 1L, 0, 1000);
+        frozen.setStatus(Status.FROZEN);
+        node.updateTransactionOutputs(wallet, Set.of(frozen, new BlockTransactionHashIndex(txid, 100, new Date(), 1L, 1, 2000)));
+    }
+
+    private static List<String> frozenCoins(Wallet wallet) {
+        return Stream.concat(Stream.of(wallet), wallet.getChildWallets().stream()).flatMap(frozenWallet -> frozenWallet.getPurposeNodes().stream()
+                .flatMap(purposeNode -> purposeNode.getChildren().stream()).flatMap(addressNode -> addressNode.getTransactionOutputs().stream())
+                .filter(output -> output.getStatus() == Status.FROZEN).map(BlockTransactionHashIndex::toString)).sorted().toList();
     }
 
     private static void setOpenWallet(Storage storage, Wallet wallet) {
