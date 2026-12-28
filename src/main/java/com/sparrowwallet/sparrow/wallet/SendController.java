@@ -512,7 +512,8 @@ public class SendController extends WalletFormController implements Initializabl
     }
 
     public void addPaymentTab() {
-        if(Config.get().getSuggestSendToMany() == null && openSendToMany()) {
+        //Send To Many creates a new transaction, which would make the payments of a replacement transaction a second time
+        if(replacedTransactionProperty.get() == null && Config.get().getSuggestSendToMany() == null && openSendToMany()) {
             return;
         }
 
@@ -521,7 +522,7 @@ public class SendController extends WalletFormController implements Initializabl
         paymentTabs.getSelectionModel().select(tab);
     }
 
-    private boolean openSendToMany() {
+    boolean openSendToMany() {
         try {
             List<Payment> payments = getPayments();
             if(payments.size() == 3) {
@@ -1423,7 +1424,7 @@ public class SendController extends WalletFormController implements Initializabl
         return addedWallets;
     }
 
-    private void setInputFieldsDisabled(boolean disablePayments, boolean disableFeeSelection) {
+    void setInputFieldsDisabled(boolean disablePayments, boolean disableFeeSelection) {
         for(int i = 0; i < paymentTabs.getTabs().size(); i++) {
             Tab tab = paymentTabs.getTabs().get(i);
             tab.setClosable(!disablePayments);
@@ -1531,16 +1532,23 @@ public class SendController extends WalletFormController implements Initializabl
     @Subscribe
     public void spendUtxos(SpendUtxoEvent event) {
         if((event.getUtxos() == null || !event.getUtxos().isEmpty()) && event.getWallet().equals(getWalletForm().getWallet())) {
-            if(paymentCodeProperty.get() != null) {
+            //The payments of a replacement transaction are not carried over, as without the replacement they would be made a second time
+            if(paymentCodeProperty.get() != null || replacedTransactionProperty.get() != null) {
                 clear(null);
             }
 
+            boolean sendMax;
             if(event.getPayments() != null) {
+                sendMax = event.getPayments().stream().anyMatch(Payment::isSendMax);
                 clear(null);
                 setPayments(event.getPayments());
-            } else if(paymentTabs.getTabs().size() == 1 && event.getUtxos() != null) {
-                Payment payment = new Payment(null, null, event.getUtxos().stream().mapToLong(BlockTransactionHashIndex::getValue).sum(), true);
-                setPayments(List.of(payment));
+            } else {
+                //Default to the maximum amount only for a single payment without an amount, and otherwise keep the payments as they are
+                sendMax = paymentTabs.getTabs().size() == 1 && !((PaymentController)paymentTabs.getTabs().getFirst().getUserData()).isAmountEntered();
+                if(sendMax && event.getUtxos() != null) {
+                    Payment payment = new Payment(null, null, event.getUtxos().stream().mapToLong(BlockTransactionHashIndex::getValue).sum(), true);
+                    setPayments(List.of(payment));
+                }
             }
 
             if(event.getOpReturns() != null) {
@@ -1561,7 +1569,7 @@ public class SendController extends WalletFormController implements Initializabl
 
             txoFilterProperty.set(null);
             paymentCodeProperty.set(event.getPaymentCode());
-            updateTransaction(event.getPayments() == null || event.getPayments().stream().anyMatch(Payment::isSendMax));
+            updateTransaction(sendMax);
 
             boolean isNotificationTransaction = (event.getPaymentCode() != null);
             notificationButton.setVisible(isNotificationTransaction);

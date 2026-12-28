@@ -364,20 +364,7 @@ public class PaymentController extends WalletFormController implements Initializ
             sendController.updateTransaction();
         });
 
-        amountUnit.getSelectionModel().select(BitcoinUnit.BTC.equals(sendController.getBitcoinUnit(Config.get().getBitcoinUnit())) ? 0 : 1);
-        amount.setTextFormatter(createAmountFormatter(Config.get().getUnitFormat(), amountUnit.getValue()));
-        amount.textProperty().addListener(amountListener);
-
-        amountUnit.valueProperty().addListener((observable, oldValue, newValue) -> {
-            Long value = getRecipientValueSats(oldValue);
-            amount.setTextFormatter(createAmountFormatter(Config.get().getUnitFormat(), newValue));
-            if(value != null) {
-                UnitFormat unitFormat = Config.get().getUnitFormat() == null ? UnitFormat.DOT : Config.get().getUnitFormat();
-                DecimalFormat df = new DecimalFormat("#.#", unitFormat.getDecimalFormatSymbols());
-                df.setMaximumFractionDigits(8);
-                amount.setText(df.format(newValue.getValue(value)));
-            }
-        });
+        initializeAmount();
 
         maxButton.setDisable(!isMaxButtonEnabled());
         sendController.utxoSelectorProperty().addListener((observable, oldValue, newValue) -> {
@@ -402,6 +389,21 @@ public class PaymentController extends WalletFormController implements Initializ
         }
 
         addValidation(validationSupport);
+    }
+
+    void initializeAmount() {
+        amountUnit.getSelectionModel().select(BitcoinUnit.BTC.equals(sendController.getBitcoinUnit(Config.get().getBitcoinUnit())) ? 0 : 1);
+        amount.setTextFormatter(createAmountFormatter(Config.get().getUnitFormat(), amountUnit.getValue()));
+        amount.textProperty().addListener(amountListener);
+
+        amountUnit.valueProperty().addListener((observable, oldValue, newValue) -> {
+            Long value = getRecipientValueSats(oldValue);
+            amount.setTextFormatter(createAmountFormatter(Config.get().getUnitFormat(), newValue));
+            if(value != null) {
+                //The amount itself is unchanged, so Max stays on if it is
+                setRecipientValueSats(value);
+            }
+        });
     }
 
     public void setPayNym(PayNym payNym) {
@@ -634,11 +636,16 @@ public class PaymentController extends WalletFormController implements Initializ
     }
 
     private CoinTextFormatter createAmountFormatter(UnitFormat unitFormat, BitcoinUnit bitcoinUnit) {
-        return new CoinTextFormatter(unitFormat, bitcoinUnit, btcAmount -> {
-            amountUnit.getSelectionModel().select(BitcoinUnit.BTC);
-            amount.setText(btcAmount);
-            amount.end();
-        });
+        return new CoinTextFormatter(unitFormat, bitcoinUnit, this::setPastedBtcAmount);
+    }
+
+    void setPastedBtcAmount(String btcAmount) {
+        //A pasted amount is chosen by the user even where it equals the amount set by Max, which leaves the text unchanged once the unit is switched
+        clearSendMax();
+        amountUnit.getSelectionModel().select(BitcoinUnit.BTC);
+        amount.setText(btcAmount);
+        amount.end();
+        sendController.updateTransaction();
     }
 
     private Long getRecipientValueSats() {
@@ -809,6 +816,7 @@ public class PaymentController extends WalletFormController implements Initializ
         } else if(utxoSelector instanceof PresetUtxoSelector presetUtxoSelector && !isValidAddressAndLabel() && sendController.getPaymentTabs().getTabs().size() == 1) {
             Payment payment = new Payment(null, null, presetUtxoSelector.getPresetUtxos().stream().mapToLong(BlockTransactionHashIndex::getValue).sum(), true);
             setPayment(payment);
+            setSendMax(true);
             return;
         }
 
@@ -903,6 +911,14 @@ public class PaymentController extends WalletFormController implements Initializ
 
     public boolean isSendMax() {
         return maxButton.isSelected();
+    }
+
+    /**
+     * Whether the amount was chosen by the user, rather than being empty or set by Max.
+     */
+    public boolean isAmountEntered() {
+        Long value = getRecipientValueSats();
+        return value != null && value > 0 && !isSendMax();
     }
 
     private void clearSendMax() {
