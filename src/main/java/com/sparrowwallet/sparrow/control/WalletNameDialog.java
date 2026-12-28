@@ -1,6 +1,7 @@
 package com.sparrowwallet.sparrow.control;
 
 import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.sparrow.AppServices;
 import com.sparrowwallet.sparrow.glyphfont.FontAwesome5;
 import com.sparrowwallet.sparrow.io.Config;
@@ -169,6 +170,33 @@ public class WalletNameDialog extends Dialog<WalletNameDialog.NameAndBirthDate> 
 
         public Date getBirthDate() {
             return birthDate;
+        }
+
+        /**
+         * Sets the birth date entered for a wallet being imported, and for its accounts unless theirs is earlier. The date in the file is kept if none was asked for.
+         */
+        public void applyBirthDate(Wallet wallet) {
+            if(birthDate == null) {
+                return;
+            }
+
+            if(wallet.getBirthDate() == null || !getLocalDate(birthDate).equals(getLocalDate(wallet.getBirthDate()))) {
+                //The scan is to start from the date entered, and not from the height the file has
+                wallet.setBirthHeight(null);
+                for(Wallet childWallet : wallet.getChildWallets()) {
+                    if(!childWallet.isNested()) {
+                        childWallet.setBirthHeight(null);
+                        if(childWallet.getBirthDate() == null || birthDate.before(childWallet.getBirthDate())) {
+                            childWallet.setBirthDate(birthDate);
+                        }
+                    }
+                }
+            }
+            wallet.setBirthDate(birthDate);
+        }
+
+        private static LocalDate getLocalDate(Date date) {
+            return date.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
         }
     }
 }

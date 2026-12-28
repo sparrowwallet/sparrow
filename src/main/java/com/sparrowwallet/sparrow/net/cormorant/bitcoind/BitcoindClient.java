@@ -88,7 +88,8 @@ public class BitcoindClient {
     private Exception lastPollException;
 
     private final boolean useWallets;
-    private boolean pruned;
+    //Package visible so tests can set it
+    boolean pruned;
     private Integer pruneHeight;
     private volatile Date cachedPrunedDate;
     private boolean legacyWalletExists;
@@ -207,23 +208,52 @@ public class BitcoindClient {
     }
 
     public void importWallets(Collection<Wallet> wallets) throws ImportFailedException {
+        Set<String> seenDescriptors = Set.copyOf(descriptorBirthDates.keySet());
+        Map<String, ScanDate> descriptors = getWalletDescriptors(wallets);
         try {
-            importDescriptors(getWalletDescriptors(wallets));
+            importDescriptors(descriptors);
         } catch(ScanDateBeforePruneException e) {
-            List<Wallet> prePruneWallets = wallets.stream()
-                    .filter(wallet -> wallet.getBirthDate() != null && wallet.getBirthDate().before(e.getPrunedDate()) && wallet.isValid()
-                            && !pruneWarnedDescriptors.contains(e.getDescriptor())
-                            && OutputDescriptor.getOutputDescriptor(wallet, KeyPurpose.RECEIVE).toString(false, true).equals(e.getDescriptor()))
-                    .sorted(Comparator.comparingLong(o -> o.getBirthDate().getTime())).collect(Collectors.toList());
-            if(!prePruneWallets.isEmpty()) {
-                pruneWarnedDescriptors.add(e.getDescriptor());
-                if(!legacyWalletExists) {
-                    legacyWalletExists = checkLegacyWalletExists();
-                }
-                Platform.runLater(() -> EventManager.get().post(new CormorantPruneStatusEvent("Error: Wallet birthday earlier than Bitcoin Core prune date", prePruneWallets.getFirst(), e.getRescanSince(), e.getPrunedDate(), legacyWalletExists)));
-            }
+            postPruneWarning(wallets, List.of(e.getDescriptor()), e.getPrunedDate());
             throw new ImportFailedException("Wallet birthday earlier than prune date");
         }
+
+        Date prunedDate = getCachedPrunedDate();
+        if(prunedDate != null) {
+            postPruneWarning(wallets, getPartlyScannedDescriptors(descriptors, seenDescriptors), prunedDate);
+        }
+    }
+
+    private synchronized void postPruneWarning(Collection<Wallet> wallets, List<String> descriptors, Date prunedDate) {
+        List<String> warningDescriptors = descriptors.stream().filter(descriptor -> !pruneWarnedDescriptors.contains(descriptor)).toList();
+        if(warningDescriptors.isEmpty()) {
+            return;
+        }
+
+        Optional<Wallet> optPrePruneWallet = wallets.stream()
+                .filter(wallet -> wallet.getBirthDate() != null && wallet.getBirthDate().before(prunedDate) && wallet.isValid()
+                        && warningDescriptors.contains(OutputDescriptor.getOutputDescriptor(wallet, KeyPurpose.RECEIVE).toString(false, true)))
+                .min(Comparator.comparingLong(wallet -> wallet.getBirthDate().getTime()));
+        if(optPrePruneWallet.isPresent()) {
+            pruneWarnedDescriptors.addAll(warningDescriptors);
+            if(!legacyWalletExists) {
+                legacyWalletExists = checkLegacyWalletExists();
+            }
+            Wallet wallet = optPrePruneWallet.get();
+            Platform.runLater(() -> EventManager.get().post(new CormorantPruneStatusEvent("Error: Wallet birthday earlier than Bitcoin Core prune date", wallet, wallet.getBirthDate(), prunedDate, legacyWalletExists)));
+        }
+    }
+
+    /**
+     * The descriptors of wallets to be retrieved for the first time on this connection, that Bitcoin Core has only scanned from a date later than the wallet birthday.
+     * A wallet already seen may have all of its history, as extending the range of a descriptor on a pruned node gives it a later date. Package visible for tests.
+     */
+    List<String> getPartlyScannedDescriptors(Map<String, ScanDate> descriptors, Set<String> seenDescriptors) {
+        return descriptors.entrySet().stream().filter(entry -> {
+            ScanDate scanDate = entry.getValue();
+            ScanDate importedScanDate = importedDescriptors.get(entry.getKey());
+            return scanDate.historyCleared && scanDate.rescanSince != null && !seenDescriptors.contains(entry.getKey())
+                    && importedScanDate != null && importedScanDate.rescanSince != null && importedScanDate.rescanSince.after(scanDate.rescanSince);
+        }).map(Map.Entry::getKey).toList();
     }
 
     private boolean checkLegacyWalletExists() {
@@ -243,7 +273,7 @@ public class BitcoindClient {
     public void importAddress(Address address, Date since) throws ImportFailedException {
         Map<String, ScanDate> outputDescriptors = new HashMap<>();
         String addressOutputDescriptor = OutputDescriptor.toDescriptorString(address);
-        outputDescriptors.put(OutputDescriptor.normalize(addressOutputDescriptor), new ScanDate(since, null, true));
+        outputDescriptors.put(OutputDescriptor.normalize(addressOutputDescriptor), new ScanDate(since, null, true, false));
         try {
             importDescriptors(outputDescriptors);
         } catch(ScanDateBeforePruneException e) {
@@ -251,7 +281,8 @@ public class BitcoindClient {
         }
     }
 
-    private Map<String, ScanDate> getWalletDescriptors(Collection<Wallet> wallets) throws ImportFailedException {
+    //Package visible for tests
+    Map<String, ScanDate> getWalletDescriptors(Collection<Wallet> wallets) throws ImportFailedException {
         List<Wallet> validWallets = wallets.stream().filter(Wallet::isValid).collect(Collectors.toList());
 
         Map<String, ScanDate> outputDescriptors = new LinkedHashMap<>();
@@ -323,7 +354,10 @@ public class BitcoindClient {
             forceRescan = true;
         }
 
-        return new ScanDate(earliestBirthDate, range, forceRescan);
+        //A wallet with its history cleared may have an earlier birthday than Bitcoin Core has scanned from
+        boolean historyCleared = txBirthDate == null && wallet.getStoredBlockHeight() != null && wallet.getStoredBlockHeight() == 0;
+
+        return new ScanDate(earliestBirthDate, range, forceRescan, historyCleared);
     }
 
     private int getWalletRange(String normalizedDescriptor, Wallet wallet, KeyPurpose keyPurpose) {
@@ -367,8 +401,9 @@ public class BitcoindClient {
         }
     }
 
-    private Set<String> addDescriptors(Map<String, ScanDate> descriptors) throws ScanDateBeforePruneException, ImportFailedException {
-        boolean forceRescan = descriptors.values().stream().anyMatch(scanDate -> scanDate.forceRescan);
+    //Package visible for tests
+    Set<String> addDescriptors(Map<String, ScanDate> descriptors) throws ScanDateBeforePruneException, ImportFailedException {
+        boolean forceRescan = descriptors.values().stream().anyMatch(scanDate -> scanDate.forceRescan || scanDate.historyCleared);
         //Bitcoin Core extends the range of a descriptor as its addresses are used, so a wanted range beyond the one last seen is compared against its current range
         boolean extending = initialized && descriptors.entrySet().stream().anyMatch(entry -> entry.getValue().range != null && importedDescriptors.containsKey(entry.getKey())
                 && importedDescriptors.get(entry.getKey()).range != null && entry.getValue().range > importedDescriptors.get(entry.getKey()).range);
@@ -380,11 +415,12 @@ public class BitcoindClient {
                 Date scanDate = result.getScanDate();
                 Date rescanSince = scanDate != null ? scanDate : (previousScanDate != null ? previousScanDate.rescanSince : null);
                 Integer range = result.range() == null ? null : result.range().get(result.range().size() - 1);
-                importedDescriptors.put(descriptor, new ScanDate(rescanSince, range, false));
+                importedDescriptors.put(descriptor, new ScanDate(rescanSince, range, false, false));
             }
         }
 
         Optional<Date> optPrunedDate = pruned ? getPrunedDate() : Optional.empty();
+        Optional<Date> optPrunedStart = optPrunedDate.map(date -> new Date(date.getTime() + PRUNED_RESCAN_TIMEGAP_MILLIS));
         Map<String, ScanDate> importingDescriptors = new LinkedHashMap<>(descriptors);
         importingDescriptors.keySet().removeAll(importedDescriptors.keySet());
         for(Map.Entry<String, ScanDate> entry : descriptors.entrySet()) {
@@ -396,12 +432,11 @@ public class BitcoindClient {
             ScanDate importedScanDate = importedDescriptors.get(entry.getKey());
             if(scanDate.range != null && importedScanDate != null && importedScanDate.range != null && scanDate.range > importedScanDate.range) {
                 Date rescanSince = scanDate.rescanSince != null && (importedScanDate.rescanSince == null || scanDate.rescanSince.before(importedScanDate.rescanSince)) ? scanDate.rescanSince : importedScanDate.rescanSince;
-                Optional<Date> optPrunedStart = optPrunedDate.map(date -> new Date(date.getTime() + PRUNED_RESCAN_TIMEGAP_MILLIS));
                 rescanSince = optPrunedStart.isPresent() && (rescanSince == null || optPrunedStart.get().after(rescanSince)) ? optPrunedStart.get() : rescanSince;
-                importingDescriptors.put(entry.getKey(), new ScanDate(rescanSince, scanDate.range, false));
-            } else if(scanDate.forceRescan) {
+                importingDescriptors.put(entry.getKey(), new ScanDate(rescanSince, scanDate.range, false, false));
+            } else if(scanDate.forceRescan || (scanDate.historyCleared && !isScannedFromPrunedStart(importedScanDate, optPrunedStart))) {
                 if(scanDate.rescanSince != null && (importedScanDate == null || importedScanDate.rescanSince == null || scanDate.rescanSince.before(importedScanDate.rescanSince))) {
-                    importingDescriptors.put(entry.getKey(), new ScanDate(scanDate.rescanSince, importedScanDate != null ? importedScanDate.range : scanDate.range, false));
+                    importingDescriptors.put(entry.getKey(), new ScanDate(scanDate.rescanSince, importedScanDate != null ? importedScanDate.range : scanDate.range, false, false));
                 }
             }
         }
@@ -468,6 +503,11 @@ public class BitcoindClient {
 
         initialized = true;
         return importingDescriptors.keySet();
+    }
+
+    //Nothing further can be scanned on a pruned node
+    private static boolean isScannedFromPrunedStart(ScanDate importedScanDate, Optional<Date> optPrunedStart) {
+        return optPrunedStart.isPresent() && importedScanDate != null && importedScanDate.rescanSince != null && !importedScanDate.rescanSince.after(optPrunedStart.get());
     }
 
     public void stop() {
@@ -888,7 +928,7 @@ public class BitcoindClient {
         return blockchainInfo.blocks() == 0 && blockchainInfo.getProgressPercent() == 100;
     }
 
-    private record ScanDate(Date rescanSince, Integer range, boolean forceRescan) {
+    record ScanDate(Date rescanSince, Integer range, boolean forceRescan, boolean historyCleared) {
         public Object getTimestamp() {
             return rescanSince == null ? "now" : rescanSince.getTime() / 1000;
         }

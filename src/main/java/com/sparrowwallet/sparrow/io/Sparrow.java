@@ -1,6 +1,11 @@
 package com.sparrowwallet.sparrow.io;
 
 import com.sparrowwallet.drongo.IOUtils;
+import com.sparrowwallet.drongo.KeyPurpose;
+import com.sparrowwallet.drongo.policy.PolicyType;
+import com.sparrowwallet.drongo.wallet.BlockTransaction;
+import com.sparrowwallet.drongo.wallet.BlockTransactionHashIndex;
+import com.sparrowwallet.drongo.wallet.Keystore;
 import com.sparrowwallet.drongo.wallet.MnemonicException;
 import com.sparrowwallet.drongo.wallet.Wallet;
 import com.sparrowwallet.drongo.wallet.WalletModel;
@@ -15,7 +20,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 public class Sparrow implements WalletImport, WalletExport {
@@ -139,6 +147,21 @@ public class Sparrow implements WalletImport, WalletExport {
                 }
             }
 
+            for(Wallet importedWallet : Stream.concat(Stream.of(wallet), wallet.getChildWallets().stream()).toList()) {
+                if(!isPassphraseOfHistory(importedWallet)) {
+                    throw new ImportException("The passphrase entered is not the one this wallet was used with. Check the passphrase, and import the wallet again.");
+                }
+            }
+
+            //The history is retrieved from the server again, and the address nodes are those of the keystores
+            for(Wallet importedWallet : Stream.concat(Stream.of(wallet), wallet.getChildWallets().stream()).toList()) {
+                if(!importedWallet.isNested()) {
+                    importedWallet.clearHistory();
+                    importedWallet.getSilentPaymentAddresses().clear();
+                }
+                resetNodes(importedWallet);
+            }
+
             return wallet;
         } catch(IOException | StorageException | MnemonicException e) {
             throw new ImportException("Error importing Sparrow wallet", e);
@@ -148,6 +171,72 @@ public class Sparrow implements WalletImport, WalletExport {
             }
 
             deleteTempDirectory(tempDir);
+        }
+    }
+
+    /**
+     * Compares the addresses derived with a passphrase entered during the import to the outputs recorded for them, including those of nested wallets as their keys are taken from this wallet.
+     *
+     * @return false if there are recorded outputs and none are paid to the address they are recorded for
+     */
+    private static boolean isPassphraseOfHistory(Wallet wallet) {
+        if(wallet.isNested() || !wallet.isValid() || wallet.getKeystores().stream().noneMatch(Keystore::needsPassphrase)) {
+            return true;
+        }
+
+        boolean compared = false;
+        for(Wallet historyWallet : Stream.concat(Stream.of(wallet), wallet.getChildWallets().stream().filter(childWallet -> childWallet.isNested() && childWallet.isValid())).toList()) {
+            for(WalletNode purposeNode : historyWallet.getPurposeNodes()) {
+                for(WalletNode addressNode : purposeNode.getChildren()) {
+                    for(BlockTransactionHashIndex output : addressNode.getTransactionOutputs()) {
+                        BlockTransaction blockTransaction = historyWallet.getTransactions().get(output.getHash());
+                        if(blockTransaction != null && blockTransaction.getTransaction() != null && output.getIndex() < blockTransaction.getTransaction().getOutputs().size()) {
+                            if(blockTransaction.getTransaction().getOutputs().get((int)output.getIndex()).getScript().equals(addressNode.getOutputScript())) {
+                                return true;
+                            }
+                            compared = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return !compared;
+    }
+
+    /**
+     * Keeps only the address nodes on the receive and change chains with their labels, and adds any missing between them. An index further past the previous one than the gap limit is not kept,
+     * and its label is detached to return when the address is next derived.
+     */
+    private static void resetNodes(Wallet wallet) {
+        List<String> purposePaths = KeyPurpose.DEFAULT_PURPOSES.stream().map(keyPurpose -> new WalletNode(wallet, keyPurpose).getDerivationPath()).toList();
+        wallet.getPurposeNodes().removeIf(purposeNode -> !purposePaths.contains(purposeNode.getDerivationPath()));
+
+        for(WalletNode purposeNode : wallet.getPurposeNodes()) {
+            Set<WalletNode> addressNodes = purposeNode.getChildren();
+            addressNodes.removeIf(node -> !new WalletNode(wallet, purposeNode.getKeyPurpose(), node.getIndex()).getDerivationPath().equals(node.getDerivationPath()));
+            addressNodes.forEach(addressNode -> addressNode.getChildren().clear());
+
+            if(wallet.getPolicyType() != PolicyType.SINGLE_SP) {
+                int lookahead = Math.max(Wallet.DEFAULT_LOOKAHEAD, wallet.getGapLimit());
+                int lastIndex = -1;
+                for(Iterator<WalletNode> iter = addressNodes.iterator(); iter.hasNext(); ) {
+                    WalletNode addressNode = iter.next();
+                    int index = addressNode.getIndex();
+                    if(index > (long)lastIndex + lookahead) {
+                        if(wallet.isValid() && addressNode.getLabel() != null && !addressNode.getLabel().isEmpty()) {
+                            wallet.getDetachedLabels().put(addressNode.getAddress().toString(), addressNode.getLabel());
+                        }
+                        iter.remove();
+                    } else {
+                        lastIndex = index;
+                    }
+                }
+
+                if(lastIndex >= 0) {
+                    purposeNode.fillToIndex(wallet, lastIndex);
+                }
+            }
         }
     }
 

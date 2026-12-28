@@ -1436,7 +1436,7 @@ public class AppController implements Initializable {
         if(optNameAndBirthDate.isPresent()) {
             WalletNameDialog.NameAndBirthDate nameAndBirthDate = optNameAndBirthDate.get();
             wallet.setName(nameAndBirthDate.getName());
-            wallet.setBirthDate(nameAndBirthDate.getBirthDate());
+            nameAndBirthDate.applyBirthDate(wallet);
             if(wallet.getPolicyType() == PolicyType.SINGLE_SP && wallet.getBirthDate() == null) {
                 wallet.setBirthDate(new Date());
             }

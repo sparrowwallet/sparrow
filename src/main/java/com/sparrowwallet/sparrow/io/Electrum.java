@@ -278,6 +278,8 @@ public class Electrum implements KeystoreFileImport, WalletImport, WalletExport 
             }
 
             wallet.updateTransactions(ew.transactions);
+            //The history is retrieved from the server again, keeping the labels
+            wallet.clearHistory();
 
             try {
                 wallet.checkWallet();
