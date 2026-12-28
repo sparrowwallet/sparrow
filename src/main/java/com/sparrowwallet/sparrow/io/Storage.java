@@ -117,7 +117,9 @@ public class Storage {
     }
 
     public void saveWallet(Wallet wallet) throws IOException, StorageException {
-        File parent = walletFile.getParentFile();
+    persistence.validateWalletFile(walletFile);
+
+    File parent = walletFile.getParentFile();
         if(!parent.exists() && !Storage.createOwnerOnlyDirectory(parent)) {
             throw new IOException("Could not create folder " + parent);
         }

@@ -282,9 +282,20 @@ public class DbPersistenceTest {
 
     @Test
     public void walletNamePunctuation() throws Exception {
-        for(String walletName : List.of("a;b", "Savings;", "Savings;ıd=1", "Savings;a\\b=1")) {
-            Assertions.assertThrows(StorageException.class, () -> createUnencryptedWallet(walletName), walletName);
-        }
+       for(String walletName : List.of("a;b", "Savings;", "Savings;谋d=1", "Savings;a\\b=1")) {
+    Assertions.assertThrows(StorageException.class,
+            () -> createUnencryptedWallet(walletName), walletName);
+
+    try(Stream<Path> paths = Files.list(tempDir)) {
+        List<String> remaining = paths
+                .map(path -> path.getFileName().toString())
+                .toList();
+
+        Assertions.assertEquals(0, remaining.size(),
+                "Wallet name [" + walletName +
+                "] left files: " + remaining);
+    }
+}
         try(Stream<Path> paths = Files.list(tempDir)) {
             Assertions.assertEquals(0, paths.count());
         }
