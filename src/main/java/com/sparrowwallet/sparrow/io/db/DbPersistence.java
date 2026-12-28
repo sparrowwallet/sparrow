@@ -1307,6 +1307,10 @@ public class DbPersistence implements Persistence {
             }
         }
     }
+    @Override
+    public void validateWalletFile(File walletFile) throws StorageException {
+        getDbName(walletFile);
+    }
 
     private File getDbName(File walletFile) throws StorageException {
         File dbFile = walletFile.getAbsoluteFile();

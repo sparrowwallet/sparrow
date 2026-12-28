@@ -27,4 +27,8 @@ public interface Persistence {
     void copyWallet(File walletFile, OutputStream outputStream) throws IOException;
     boolean isClosed();
     void close();
+
+    default void validateWalletFile(File walletFile) throws StorageException {
+    }
+
 }
