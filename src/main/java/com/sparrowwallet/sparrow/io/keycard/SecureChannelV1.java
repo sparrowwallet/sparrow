@@ -12,9 +12,11 @@ import java.security.*;
 import java.util.Arrays;
 
 /**
- * Handles a SecureChannel session with the card.
+ * Handles a version 1 secure channel session with the card, as specified in the SECURE_CHANNEL.md document. The
+ * session keys are derived from an EC-DH secret and a pairing key, messages are encrypted with AES-CBC and
+ * authenticated with a CBC-MAC which is carried in the IV of the next message.
  */
-public class SecureChannelSession {
+public class SecureChannelV1 implements SecureChannel {
     public static final short SC_SECRET_LENGTH = 32;
     public static final short SC_BLOCK_SIZE = 16;
 
@@ -43,9 +45,9 @@ public class SecureChannelSession {
     private boolean open;
 
     /**
-     * Constructs a SecureChannel session on the client.
+     * Constructs a version 1 secure channel session on the client.
      */
-    public SecureChannelSession() {
+    public SecureChannelV1() {
         random = new SecureRandom();
         open = false;
     }
@@ -81,6 +83,7 @@ public class SecureChannelSession {
      *
      * @return the pairing information
      */
+    @Override
     public Pairing getPairing() {
         return pairing;
     }
@@ -90,6 +93,7 @@ public class SecureChannelSession {
      *
      * @param pairing the pairing information
      */
+    @Override
     public void setPairing(Pairing pairing) {
         this.pairing = pairing;
     }
@@ -101,6 +105,7 @@ public class SecureChannelSession {
      * @param apduChannel the apdu channel
      * @throws IOException communication error
      */
+    @Override
     public void autoOpenSecureChannel(CardChannel apduChannel) throws IOException, APDUException {
         APDUResponse response = openSecureChannel(apduChannel, pairing.getPairingIndex(), publicKey);
         response.checkOK("OPEN SECURE CHANNEL failed");
@@ -153,6 +158,7 @@ public class SecureChannelSession {
      * @param apduChannel the apdu channel
      * @throws IOException communication error
      */
+    @Override
     public void autoPair(CardChannel apduChannel, byte[] sharedSecret) throws IOException, APDUException {
         byte[] challenge = new byte[32];
         random.nextBytes(challenge);
@@ -193,6 +199,7 @@ public class SecureChannelSession {
      * @param apduChannel the apdu channel
      * @throws IOException communication error
      */
+    @Override
     public void autoUnpair(CardChannel apduChannel) throws IOException, APDUException {
         unpair(apduChannel, pairing.getPairingIndex()).checkOK("Unpairing failed");
     }
@@ -206,6 +213,7 @@ public class SecureChannelSession {
      * @return the raw card response
      * @throws IOException communication error
      */
+    @Override
     public APDUResponse openSecureChannel(CardChannel apduChannel, byte index, byte[] data) throws IOException {
         open = false;
         APDUCommand openSecureChannel = new APDUCommand(0x80, INS_OPEN_SECURE_CHANNEL, index, 0, data);
@@ -219,6 +227,7 @@ public class SecureChannelSession {
      * @return the raw card response
      * @throws IOException communication error
      */
+    @Override
     public APDUResponse mutuallyAuthenticate(CardChannel apduChannel) throws IOException {
         byte[] data = new byte[SC_SECRET_LENGTH];
         random.nextBytes(data);
@@ -234,6 +243,7 @@ public class SecureChannelSession {
      * @return the raw card response
      * @throws IOException communication error
      */
+    @Override
     public APDUResponse mutuallyAuthenticate(CardChannel apduChannel, byte[] data) throws IOException {
         APDUCommand mutuallyAuthenticate = protectedCommand(0x80, INS_MUTUALLY_AUTHENTICATE, 0, 0, data);
         return transmit(apduChannel, mutuallyAuthenticate);
@@ -248,6 +258,7 @@ public class SecureChannelSession {
      * @return the raw card response
      * @throws IOException communication error
      */
+    @Override
     public APDUResponse pair(CardChannel apduChannel, byte p1, byte[] data) throws IOException {
         APDUCommand pair = new APDUCommand(0x80, INS_PAIR, p1, 0, data);
         return transmit(apduChannel, pair);
@@ -261,6 +272,7 @@ public class SecureChannelSession {
      * @return the raw card response
      * @throws IOException communication error
      */
+    @Override
     public APDUResponse unpair(CardChannel apduChannel, byte p1) throws IOException {
         APDUCommand unpair = protectedCommand(0x80, INS_UNPAIR, p1, 0, new byte[0]);
         return transmit(apduChannel, unpair);
@@ -272,6 +284,7 @@ public class SecureChannelSession {
      * @param apduChannel the apdu channel
      * @throws IOException communication error
      */
+    @Override
     public void unpairOthers(CardChannel apduChannel) throws IOException, APDUException {
         for(int i = 0; i < PAIRING_MAX_CLIENT_COUNT; i++) {
             if(i != pairing.getPairingIndex()) {
@@ -329,6 +342,7 @@ public class SecureChannelSession {
      * @param data the data, can be an empty array but not null
      * @return the command APDU
      */
+    @Override
     public APDUCommand protectedCommand(int cla, int ins, int p1, int p2, byte[] data) {
         byte[] finalData;
 
@@ -355,6 +369,7 @@ public class SecureChannelSession {
      * @return the unwrapped response APDU
      * @throws IOException transmission error
      */
+    @Override
     public APDUResponse transmit(CardChannel apduChannel, APDUCommand apdu) throws IOException {
         APDUResponse resp = apduChannel.send(apdu);
 
@@ -383,8 +398,9 @@ public class SecureChannelSession {
     }
 
     /**
-     * Marks the SecureChannel as closed
+     * Marks the secure channel as closed
      */
+    @Override
     public void reset() {
         open = false;
     }
@@ -416,16 +432,8 @@ public class SecureChannelSession {
     }
 
     /**
-     * Marks the SecureChannel as open. Only to be used when writing tests for the SecureChannel, in normal operation this
-     * would only make things wrong.
-     *
-     */
-    protected void setOpen() {
-        open = true;
-    }
-
-    /**
-     * Calculates a CMAC from the metadata and data provided and sets it as the IV for the next message.
+     * Calculates a CBC-MAC from the metadata and data provided and sets it as the IV for the next message. The card
+     * uses a plain CBC-MAC rather than CMAC, which the no-padding AES-CBC cipher provides by starting from a zero IV.
      *
      * @param meta metadata
      * @param data data
